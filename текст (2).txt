@@ -24,9 +24,9 @@ from aiogram.types import (
 # ==================== CONFIG ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = None
-ADMIN_USERNAME = ""
-PAY_PHONE = ""
-CHANNEL_USERNAME = "lebet_of"
+ADMIN_USERNAME = "8356284598"
+PAY_PHONE = "79138939930 озон банк,сбер,т-банк после оплаты отправить чек @bibyn"
+CHANNEL_USERNAME = "LewinChannel"
 CHANNEL_ID = None
 CHANNEL_URL = f"https://t.me/{CHANNEL_USERNAME}"
 STAR_RATE_RUB = 1.85
