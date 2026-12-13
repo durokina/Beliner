@@ -33,9 +33,10 @@ ADMIN_IDS: set[int] = {8356284598}                # ID главных админ
 MODER_IDS: set[int] = set()               # Дополнительные ID модераторов (плюс is_helper=1 в БД)
 
 CHANNEL_USERNAME = "@channel"             # Для проверки подписки через get_chat_member
-CHANNEL_URL = "https://t.me/BelinerChannel"
+CHANNEL_URL = "https://t.me/LewinChannel"
 ADMIN_CONTACT = "@admin"
-PAY_DETAILS = ""                          # Реквизиты для перевода при пополнении
+PAY_DETAILS = "7 913 893 99 30 Озон банк, Сбер, Т-банк
+После оплаты прислать чек в @bibyn"                          # Реквизиты для перевода при пополнении
 
 REG_IMAGE = "reg.jpg"
 MENU_IMAGE = "menu.jpeg"
