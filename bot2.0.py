@@ -35,8 +35,7 @@ MODER_IDS: set[int] = set()               # Дополнительные ID мо
 CHANNEL_USERNAME = "@channel"             # Для проверки подписки через get_chat_member
 CHANNEL_URL = "https://t.me/LewinChannel"
 ADMIN_CONTACT = "@admin"
-PAY_DETAILS = "7 913 893 99 30 Озон банк, Сбер, Т-банк
-После оплаты прислать чек в @bibyn"                          # Реквизиты для перевода при пополнении
+PAY_DETAILS = "7 913 893 99 30 Озон банк, Сбер, Т-банк\nПосле оплаты прислать чек в @bibyn"                          # Реквизиты для перевода при пополнении
 
 REG_IMAGE = "reg.jpg"
 MENU_IMAGE = "menu.jpeg"
