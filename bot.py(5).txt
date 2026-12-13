@@ -1,0 +1,4300 @@
+import asyncio
+import logging
+import os
+import random
+import re
+import sqlite3
+import time
+import uuid
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove,
+    FSInputFile, TelegramObject,
+)
+
+# ==================== CONFIG ====================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_ID = 0
+ADMIN_USERNAME = "admin"
+PAY_PHONE = ""
+CHANNEL_USERNAME = "channel"
+CHANNEL_ID = None
+CHANNEL_URL = f"https://t.me/{CHANNEL_USERNAME}"
+STAR_RATE_RUB = 1.85
+REFERRAL_REWARD = 10.0
+MIN_DEPOSIT = 50
+MIN_WITHDRAW = 150
+MIN_BET = 10
+MIN_PVP_BET = 10
+DEPOSIT_FEE = 0.10
+WITHDRAW_FEE = 0.10
+DB_PATH = "bot.db"
+MENU_IMAGE_PATH = "menu.png"
+KMN_GIF_PATH = "kmn.gif"
+
+ROULETTE_MULTS = {"red": 1.5, "black": 1.5, "green": 2.0}
+ROULETTE_WEIGHTS = {"red": 9, "black": 9, "green": 2}
+COLOR_EMOJI = {"red": "🔴", "black": "⚫", "green": "🟢"}
+COLOR_NAME = {"red": "Красный", "black": "Чёрный", "green": "Зелёный"}
+
+DICE_SINGLE_MULT = 1.8
+MINES_SINGLE_MULT = 1.6
+
+ROCKET_MAX = 3.0
+ROCKET_STEP = 0.1
+ROCKET_TICK = 0.35
+
+UPGRADER_MAX_WIN = 10000
+UPGRADER_EDGE = 0.05
+
+BUCKSHOT_WIN_TARGET = 7
+
+RPS_TIMEOUT = 10
+RPS_WIN_TARGET = 5
+
+RULES_TEXT = f"""📜 ПОЛЬЗОВАТЕЛЬСКОЕ СОГЛАШЕНИЕ
+
+1. Все ставки и переводы осуществляются добровольно.
+2. Пополнение — минимум 50₽ (при оплате учитывайте +10%).
+3. Вывод — минимум 150₽ (с удержанием 10%). Доступен вывод на карту/СБП и в Telegram Stars (1.85₽ = 1 ⭐).
+4. Администрация не несёт ответственности за потерю средств в результате ставок.
+5. Запрещено мошенничество и попытки обмана бота.
+6. 🛒 Безопасная сделка в Маркете: при покупке товара ваши деньги защищены. Они хранятся на безопасном (эскроу) счёте и переводятся продавцу только после вашего подтверждения получения товара. До момента подтверждения средства находятся под защитой бота.
+7. Администрация вправе изменять условия данного пользовательского соглашения без предварительного уведомления пользователей. Актуальная версия всегда доступна в главном меню по кнопке «📜 Правила».
+8. Любые споры решаются с админом @{ADMIN_USERNAME}.
+
+Нажимая «Я согласен с правилами», вы подтверждаете, что ознакомились с ними и согласны."""
+
+INSTRUCTIONS = {
+    "roulette": (
+        "🎰 <b>РУЛЕТКА</b>\n\n"
+        "Выберите цвет: 🔴 красный, ⚫ чёрный или 🟢 зелёный.\n"
+        "Затем нажмите «Крутить».\n\n"
+        "• 🔴 Красный: ×1.5\n• ⚫ Чёрный: ×1.5\n• 🟢 Зелёный: ×2\n\n"
+        "Шансы: ⚫ 9/20, 🔴 9/20, 🟢 2/20"
+    ),
+    "rocket": (
+        "🚀 <b>РАКЕТКА</b>\n\n"
+        "Ставка списывается сразу. Ракета летит от 1.0× до 3.0×.\n"
+        "Вовремя нажмите <b>СТОП</b>, чтобы забрать выигрыш (ставка × текущий коэффициент).\n"
+        "Если ракета взорвётся — ставка сгорает.\n\n"
+        "Чем дольше летит — тем выше риск и выигрыш."
+    ),
+    "upgrader": (
+        "⬆️ <b>UPGRADER</b>\n\n"
+        "Выберите ставку и желаемую сумму выигрыша (до 10000₽).\n"
+        "Шанс = (ставка / цель) × 95%.\n\n"
+        "• Выиграли — получаете выбранную сумму\n• Проиграли — теряете ставку\n\n"
+        "Чем выше цель — тем ниже шанс."
+    ),
+    "dice_single": (
+        "🎲 <b>КУБИК (ОДИНОЧНЫЙ)</b>\n\n"
+        "Выберите диапазон кубика (1–6) и сделайте ставку.\n\n"
+        "• 📉 Меньше (1–3): <b>×1.8</b>\n"
+        "• 📈 Больше (4–6): <b>×1.8</b>\n\n"
+        "Угадали диапазон — забираете выигрыш."
+    ),
+    "mines_single": (
+        "💣 <b>САПЁР (ОДИНОЧНЫЙ)</b>\n\n"
+        "Сделайте ставку и выберите одну из 5 ячеек.\n"
+        "В одной ячейке спрятана мина 💣, остальные 4 безопасные 💎.\n\n"
+        "• Открыли 💎 — выигрыш <b>×1.6</b>\n"
+        "• Нарвались на 💣 — ставка сгорает"
+    ),
+    "rps": (
+        "✊✌️✋ <b>КАМЕНЬ • НОЖНИЦЫ • БУМАГА</b>\n\n"
+        "Каждый раунд вы и противник выбираете один вариант. <b>10 секунд</b> на ход.\n\n"
+        "• ✊ Камень бьёт ✌️ Ножницы\n• ✌️ Ножницы бьют ✋ Бумагу\n• ✋ Бумага бьёт ✊ Камень\n\n"
+        "Ничья или если кто-то не успел — раунд переигрывается. До 5 побед."
+    ),
+    "coin": (
+        "🪙 <b>ОРЁЛ И РЕШКА</b>\n\n"
+        "Случайный игрок загадывает сторону монеты (🦅 орёл / 🪙 решка).\n"
+        "Монета подбрасывается.\n\n"
+        "• Угадал — забираешь ставку соперника\n• Не угадал — соперник забирает твою"
+    ),
+    "buckshot": (
+        "🔫 <b>BACK SHOT ROULETTE</b>\n\n"
+        "Русская рулетка на двоих. Каждый барабан — 3-5 патронов. "
+        "Вы увидите количество боевых и холостых (порядок неизвестен).\n\n"
+        "Стреляете по очереди. На ходу выбираете:\n"
+        "• 🎯 <b>В себя + холостой</b> → ещё один ход\n"
+        "• 🎯 <b>В себя + боевой</b> → раунд сопернику\n"
+        "• 🎯 <b>В противника + боевой</b> → раунд вам\n"
+        "• 🎯 <b>В противника + холостой</b> → ход переходит\n\n"
+        "До 7 побед."
+    ),
+    "pvp_dice": (
+        "🎲 <b>КУБИК 1 НА 1</b>\n\n"
+        "Оба игрока бросают шестигранный кубик.\n\n"
+        "• Больше число — забирает весь банк (ставка × 2)\n"
+        "• При ничьей — автоматический переброс"
+    ),
+    "pvp_oddeven": (
+        "🔢 <b>ЧЁТ / НЕЧЕТ</b>\n\n"
+        "Случайный игрок выбирает <b>Чётное</b> или <b>Нечётное</b>.\n"
+        "Выпадает случайное число от 1 до 10.\n\n"
+        "• Угадал — забирает банк\n• Не угадал — банк забирает соперник"
+    ),
+}
+
+# ==================== DB ====================
+def db_conn():
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    return c
+
+def db_init():
+    c = db_conn()
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS users(
+        user_id INTEGER PRIMARY KEY,
+        username TEXT, phone TEXT, bank TEXT,
+        balance REAL DEFAULT 0, registered INTEGER DEFAULT 0,
+        banned INTEGER DEFAULT 0,
+        referrer_id INTEGER, ref_rewarded INTEGER DEFAULT 0,
+        is_helper INTEGER DEFAULT 0, reg_bl_after INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS reg_blacklist(
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS events(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT UNIQUE, opt1 TEXT, opt2 TEXT,
+        coef1 REAL, coef2 REAL,
+        status TEXT DEFAULT 'open', winner INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS bets(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER, event_id INTEGER,
+        option INTEGER, amount REAL,
+        status TEXT DEFAULT 'pending'
+    );
+    CREATE TABLE IF NOT EXISTS deposits(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER, amount REAL,
+        status TEXT DEFAULT 'pending'
+    );
+    CREATE TABLE IF NOT EXISTS withdrawals(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER, amount REAL,
+        phone TEXT, bank TEXT,
+        status TEXT DEFAULT 'pending'
+    );
+    CREATE TABLE IF NOT EXISTS promocodes(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT UNIQUE NOT NULL,
+        amount REAL NOT NULL,
+        active INTEGER DEFAULT 1,
+        expires_at REAL
+    );
+    CREATE TABLE IF NOT EXISTS promo_uses(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        promo_id INTEGER NOT NULL,
+        UNIQUE(user_id, promo_id)
+    );
+    CREATE TABLE IF NOT EXISTS shops(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_id INTEGER UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS shop_products(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        shop_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        price REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS shop_orders(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        shop_id INTEGER NOT NULL,
+        buyer_id INTEGER NOT NULL,
+        product_id INTEGER NOT NULL,
+        product_name TEXT,
+        quantity INTEGER NOT NULL,
+        total REAL NOT NULL,
+        status TEXT DEFAULT 'pending',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS game_logs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        game TEXT NOT NULL,
+        bet REAL NOT NULL,
+        payout REAL DEFAULT 0,
+        net REAL DEFAULT 0,
+        details TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    """)
+    u_cols = [r["name"] for r in c.execute("PRAGMA table_info(users)").fetchall()]
+    for col_sql in [
+        ("banned", "ALTER TABLE users ADD COLUMN banned INTEGER DEFAULT 0"),
+        ("referrer_id", "ALTER TABLE users ADD COLUMN referrer_id INTEGER"),
+        ("ref_rewarded", "ALTER TABLE users ADD COLUMN ref_rewarded INTEGER DEFAULT 0"),
+        ("is_helper", "ALTER TABLE users ADD COLUMN is_helper INTEGER DEFAULT 0"),
+        ("reg_bl_after", "ALTER TABLE users ADD COLUMN reg_bl_after INTEGER DEFAULT 0"),
+    ]:
+        if col_sql[0] not in u_cols:
+            c.execute(col_sql[1])
+
+    p_cols = [r["name"] for r in c.execute("PRAGMA table_info(promocodes)").fetchall()]
+    if "expires_at" not in p_cols:
+        c.execute("ALTER TABLE promocodes ADD COLUMN expires_at REAL")
+
+    c.commit(); c.close()
+
+def normalize_phone(phone: str) -> str:
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    return "+" + digits if digits else ""
+
+def db_phone_exists(phone: str, exclude_uid: int | None = None) -> bool:
+    norm = normalize_phone(phone)
+    if not norm:
+        return False
+    c = db_conn()
+    rows = c.execute("SELECT user_id, phone FROM users WHERE registered=1 AND phone IS NOT NULL").fetchall()
+    c.close()
+    for r in rows:
+        if exclude_uid is not None and int(r["user_id"]) == int(exclude_uid):
+            continue
+        if normalize_phone(r["phone"]) == norm:
+            return True
+    return False
+
+def db_get_user(uid):
+    c = db_conn(); r = c.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone(); c.close(); return r
+
+def db_get_user_by_username(u):
+    uname = (u or "").lstrip("@").strip()
+    c = db_conn(); r = c.execute("SELECT * FROM users WHERE LOWER(username)=LOWER(?)", (uname,)).fetchone(); c.close(); return r
+
+def db_find_user(query: str):
+    raw = (query or "").strip()
+    if raw.lstrip("-").isdigit():
+        return db_get_user(int(raw))
+    uname = raw[1:] if raw.startswith("@") else raw
+    return db_get_user_by_username(uname)
+
+def is_admin(uid: int) -> bool:
+    return bool(ADMIN_ID) and int(uid) == int(ADMIN_ID)
+
+def is_helper(uid: int) -> bool:
+    if is_admin(uid):
+        return False
+    u = db_get_user(uid)
+    return bool(u and u["is_helper"])
+
+def can_manage_events_or_announce(uid: int) -> bool:
+    return is_admin(uid) or is_helper(uid)
+
+def db_set_helper(uid: int, val: int):
+    c = db_conn()
+    c.execute("""INSERT INTO users(user_id, balance, registered, banned, is_helper)
+        VALUES(?, 0, 0, 0, ?)
+        ON CONFLICT(user_id) DO UPDATE SET is_helper=excluded.is_helper""",
+        (uid, 1 if val else 0))
+    c.commit(); c.close()
+
+# --- Registration blacklist ---
+def db_reg_bl_get(uid: int):
+    c = db_conn(); r = c.execute("SELECT * FROM reg_blacklist WHERE user_id=?", (uid,)).fetchone(); c.close(); return r
+
+def db_reg_bl_list():
+    c = db_conn(); r = c.execute("SELECT * FROM reg_blacklist ORDER BY added_at DESC").fetchall(); c.close(); return r
+
+def db_reg_bl_add(uid: int, username: str | None):
+    uname = (username or "").lstrip("@").strip() or None
+    u = db_get_user(uid)
+    was_reg = bool(u and u["registered"])
+    c = db_conn()
+    c.execute("""INSERT INTO reg_blacklist(user_id, username) VALUES(?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET username=COALESCE(excluded.username, reg_blacklist.username)""",
+        (uid, uname))
+    if was_reg:
+        c.execute("UPDATE users SET reg_bl_after=1 WHERE user_id=?", (uid,))
+    else:
+        c.execute("""INSERT INTO users(user_id, username, balance, registered, banned, reg_bl_after)
+            VALUES(?, ?, 0, 0, 0, 0)
+            ON CONFLICT(user_id) DO UPDATE SET username=COALESCE(excluded.username, users.username)""",
+            (uid, uname))
+    c.commit(); c.close()
+
+def db_reg_bl_remove(uid: int):
+    c = db_conn()
+    c.execute("DELETE FROM reg_blacklist WHERE user_id=?", (uid,))
+    c.execute("UPDATE users SET reg_bl_after=0 WHERE user_id=?", (uid,))
+    c.commit(); c.close()
+
+def is_in_reg_blacklist(uid: int) -> bool:
+    return db_reg_bl_get(uid) is not None
+
+def is_post_reg_blacklisted(uid: int) -> bool:
+    u = db_get_user(uid)
+    return bool(u and u["reg_bl_after"] and is_in_reg_blacklist(uid))
+
+def db_get_all_users():
+    c = db_conn(); r = c.execute("SELECT user_id, username FROM users WHERE registered=1 AND COALESCE(banned,0)=0 AND COALESCE(reg_bl_after,0)=0").fetchall(); c.close(); return r
+
+def db_get_users_balances(limit=50):
+    c = db_conn()
+    r = c.execute("SELECT user_id, username, balance, bank, COALESCE(banned,0) AS banned FROM users WHERE registered=1 ORDER BY balance DESC LIMIT ?", (limit,)).fetchall()
+    c.close(); return r
+
+def db_set_user_banned(uid, banned: int):
+    c = db_conn()
+    c.execute("UPDATE users SET banned=? WHERE user_id=?", (1 if banned else 0, uid))
+    c.commit(); c.close()
+
+def db_set_referrer(uid: int, referrer_id: int):
+    if uid == referrer_id:
+        return
+    u = db_get_user(uid)
+    if u and u["registered"]:
+        return
+    if u and u["referrer_id"]:
+        return
+    c = db_conn()
+    c.execute("""INSERT INTO users(user_id, balance, registered, banned, referrer_id, ref_rewarded)
+        VALUES(?, 0, 0, 0, ?, 0)
+        ON CONFLICT(user_id) DO UPDATE SET
+        referrer_id=COALESCE(users.referrer_id, excluded.referrer_id)""",
+        (uid, referrer_id))
+    c.commit(); c.close()
+
+def db_claim_referral_reward(uid: int) -> int | None:
+    c = db_conn()
+    row = c.execute("SELECT referrer_id, COALESCE(ref_rewarded, 0) AS ref_rewarded FROM users WHERE user_id=?", (uid,)).fetchone()
+    if not row or not row["referrer_id"] or row["ref_rewarded"]:
+        c.close(); return None
+    ref_id = int(row["referrer_id"])
+    if ref_id == uid:
+        c.close(); return None
+    c.execute("UPDATE users SET ref_rewarded=1 WHERE user_id=?", (uid,))
+    c.execute("UPDATE users SET balance=ROUND(balance+?, 2) WHERE user_id=?", (REFERRAL_REWARD, ref_id))
+    c.commit(); c.close()
+    return ref_id
+
+def db_get_referral_count(uid: int) -> int:
+    c = db_conn()
+    row = c.execute("SELECT COUNT(*) AS cnt FROM users WHERE referrer_id=? AND registered=1", (uid,)).fetchone()
+    c.close()
+    return int(row["cnt"]) if row else 0
+
+def db_save_user(uid, username, phone, bank):
+    c = db_conn()
+    c.execute("""INSERT INTO users(user_id, username, phone, bank, balance, registered, banned, ref_rewarded)
+        VALUES(?, ?, ?, ?, 0, 1, 0, 0)
+        ON CONFLICT(user_id) DO UPDATE SET
+        username=excluded.username, phone=excluded.phone, bank=excluded.bank, registered=1""",
+        (uid, username, phone, bank))
+    c.commit(); c.close()
+
+def db_change_balance(uid, delta):
+    c = db_conn(); c.execute("UPDATE users SET balance=ROUND(balance+?,2) WHERE user_id=?", (delta, uid)); c.commit(); c.close()
+
+def db_log_game(user_id, game, bet, payout=0.0, details=""):
+    bet = round(float(bet), 2)
+    payout = round(float(payout), 2)
+    net = round(payout - bet, 2)
+    c = db_conn()
+    c.execute("INSERT INTO game_logs(user_id, game, bet, payout, net, details) VALUES(?,?,?,?,?,?)",
+              (user_id, game, bet, payout, net, details))
+    c.commit(); c.close()
+
+def db_get_recent_game_logs(limit=25, user_id=None):
+    c = db_conn()
+    if user_id is not None:
+        r = c.execute("SELECT * FROM game_logs WHERE user_id=? ORDER BY id DESC LIMIT ?", (user_id, limit)).fetchall()
+    else:
+        r = c.execute("SELECT * FROM game_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    c.close(); return r
+
+def db_get_game_stats():
+    c = db_conn()
+    r = c.execute("""
+        SELECT
+            COUNT(*) AS cnt,
+            COALESCE(SUM(bet), 0) AS total_bet,
+            COALESCE(SUM(payout), 0) AS total_payout,
+            COALESCE(SUM(net), 0) AS total_net
+        FROM game_logs
+    """).fetchone()
+    c.close(); return r
+
+def db_create_event(name, o1, o2, c1, c2):
+    c = db_conn(); c.execute("INSERT INTO events(name,opt1,opt2,coef1,coef2) VALUES(?,?,?,?,?)", (name,o1,o2,c1,c2)); c.commit(); c.close()
+
+def db_get_event_by_name(name):
+    c = db_conn(); r = c.execute("SELECT * FROM events WHERE name=?", (name,)).fetchone(); c.close(); return r
+
+def db_get_event(eid):
+    c = db_conn(); r = c.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone(); c.close(); return r
+
+def db_get_open_events():
+    c = db_conn(); r = c.execute("SELECT * FROM events WHERE status='open'").fetchall(); c.close(); return r
+
+def db_get_all_events(limit=30):
+    c = db_conn(); r = c.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall(); c.close(); return r
+
+def db_close_event(eid, w):
+    c = db_conn(); c.execute("UPDATE events SET status='closed', winner=? WHERE id=?", (w, eid)); c.commit(); c.close()
+
+def db_cancel_event(eid):
+    c = db_conn(); c.execute("UPDATE events SET status='cancelled' WHERE id=?", (eid,)); c.commit(); c.close()
+
+def db_create_bet(uid, eid, opt, amt):
+    c = db_conn(); c.execute("INSERT INTO bets(user_id,event_id,option,amount) VALUES(?,?,?,?)", (uid,eid,opt,amt)); c.commit(); c.close()
+
+def db_get_event_bets(eid):
+    c = db_conn(); r = c.execute("SELECT * FROM bets WHERE event_id=? AND status='pending'", (eid,)).fetchall(); c.close(); return r
+
+def db_update_bet_status(bid, s):
+    c = db_conn(); c.execute("UPDATE bets SET status=? WHERE id=?", (s, bid)); c.commit(); c.close()
+
+def db_create_deposit(uid, amt):
+    c = db_conn(); cur = c.execute("INSERT INTO deposits(user_id,amount) VALUES(?,?)", (uid,amt)); c.commit(); rid = cur.lastrowid; c.close(); return rid
+
+def db_get_deposit(did):
+    c = db_conn(); r = c.execute("SELECT * FROM deposits WHERE id=?", (did,)).fetchone(); c.close(); return r
+
+def db_update_deposit_status(did, s):
+    c = db_conn(); c.execute("UPDATE deposits SET status=? WHERE id=?", (s, did)); c.commit(); c.close()
+
+def db_get_recent_deposits(limit=20):
+    c = db_conn(); r = c.execute("SELECT * FROM deposits ORDER BY id DESC LIMIT ?", (limit,)).fetchall(); c.close(); return r
+
+def db_create_withdrawal(uid, amt, phone, bank):
+    c = db_conn(); cur = c.execute("INSERT INTO withdrawals(user_id,amount,phone,bank) VALUES(?,?,?,?)", (uid,amt,phone,bank)); c.commit(); rid = cur.lastrowid; c.close(); return rid
+
+def db_get_withdrawal(wid):
+    c = db_conn(); r = c.execute("SELECT * FROM withdrawals WHERE id=?", (wid,)).fetchone(); c.close(); return r
+
+def db_update_withdrawal_status(wid, s):
+    c = db_conn(); c.execute("UPDATE withdrawals SET status=? WHERE id=?", (s, wid)); c.commit(); c.close()
+
+def db_get_recent_withdrawals(limit=20):
+    c = db_conn(); r = c.execute("SELECT * FROM withdrawals ORDER BY id DESC LIMIT ?", (limit,)).fetchall(); c.close(); return r
+
+def db_promo_add(code, amount, expires_at: float | None = None):
+    c = db_conn()
+    try:
+        c.execute("INSERT INTO promocodes(code,amount,expires_at) VALUES(?,?,?)", (code.upper(), amount, expires_at))
+        c.commit(); return True
+    except sqlite3.IntegrityError:
+        return False
+    finally:
+        c.close()
+
+def db_promo_get(code):
+    c = db_conn(); r = c.execute("SELECT * FROM promocodes WHERE code=?", (code.upper(),)).fetchone(); c.close(); return r
+
+def db_promo_get_by_id(pid: int):
+    c = db_conn(); r = c.execute("SELECT * FROM promocodes WHERE id=?", (pid,)).fetchone(); c.close(); return r
+
+def db_promo_del(pid):
+    c = db_conn()
+    c.execute("DELETE FROM promo_uses WHERE promo_id=?", (pid,))
+    c.execute("DELETE FROM promocodes WHERE id=?", (pid,))
+    c.commit(); c.close()
+
+def db_promo_list():
+    c = db_conn(); r = c.execute("SELECT * FROM promocodes ORDER BY id").fetchall(); c.close(); return r
+
+def db_promo_used(uid, pid):
+    c = db_conn(); r = c.execute("SELECT 1 FROM promo_uses WHERE user_id=? AND promo_id=?", (uid, pid)).fetchone(); c.close(); return r is not None
+
+def db_promo_mark(uid, pid):
+    c = db_conn(); c.execute("INSERT OR IGNORE INTO promo_uses(user_id, promo_id) VALUES(?,?)", (uid, pid)); c.commit(); c.close()
+
+def format_promo_expiry(expires_at) -> str:
+    if not expires_at:
+        return "бессрочный"
+    rem = float(expires_at) - time.time()
+    if rem <= 0:
+        return "истёк"
+    if rem >= 86400:
+        days = rem / 86400
+        return f"ещё {days:.1f} дн."
+    mins = max(1, int(round(rem / 60)))
+    return f"ещё {mins} мин."
+
+def parse_duration_arg(token: str) -> float | None:
+    s = token.strip().lower().replace(",", ".")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mмdд])$", s)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2)
+    if val <= 0:
+        return None
+    if unit in ("m", "м"):
+        return val * 60.0
+    return val * 86400.0
+
+def db_shop_create(owner_id, name, description):
+    c = db_conn()
+    try:
+        cur = c.execute("INSERT INTO shops(owner_id,name,description) VALUES(?,?,?)", (owner_id, name, description))
+        c.commit(); rid = cur.lastrowid; c.close(); return rid
+    except sqlite3.IntegrityError:
+        c.close(); return None
+
+def db_shop_get(sid):
+    c = db_conn(); r = c.execute("SELECT * FROM shops WHERE id=?", (sid,)).fetchone(); c.close(); return r
+
+def db_shop_by_owner(uid):
+    c = db_conn(); r = c.execute("SELECT * FROM shops WHERE owner_id=?", (uid,)).fetchone(); c.close(); return r
+
+def db_shop_list():
+    c = db_conn(); r = c.execute("SELECT * FROM shops ORDER BY id").fetchall(); c.close(); return r
+
+def db_shop_update(sid, name, description):
+    c = db_conn(); c.execute("UPDATE shops SET name=?, description=? WHERE id=?", (name, description, sid)); c.commit(); c.close()
+
+def db_shop_delete(sid):
+    c = db_conn()
+    c.execute("DELETE FROM shop_products WHERE shop_id=?", (sid,))
+    c.execute("DELETE FROM shops WHERE id=?", (sid,))
+    c.commit(); c.close()
+
+def db_shop_products(sid):
+    c = db_conn(); r = c.execute("SELECT * FROM shop_products WHERE shop_id=?", (sid,)).fetchall(); c.close(); return r
+
+def db_shop_product(pid):
+    c = db_conn(); r = c.execute("SELECT * FROM shop_products WHERE id=?", (pid,)).fetchone(); c.close(); return r
+
+def db_shop_products_clear(sid):
+    c = db_conn(); c.execute("DELETE FROM shop_products WHERE shop_id=?", (sid,)); c.commit(); c.close()
+
+def db_shop_product_add(sid, name, price):
+    c = db_conn(); c.execute("INSERT INTO shop_products(shop_id,name,price) VALUES(?,?,?)", (sid,name,price)); c.commit(); c.close()
+
+def db_order_create(shop_id, buyer_id, product_id, product_name, quantity, total):
+    c = db_conn()
+    cur = c.execute("""INSERT INTO shop_orders(shop_id,buyer_id,product_id,product_name,quantity,total)
+        VALUES(?,?,?,?,?,?)""", (shop_id, buyer_id, product_id, product_name, quantity, total))
+    c.commit(); rid = cur.lastrowid; c.close(); return rid
+
+def db_order_get(oid):
+    c = db_conn(); r = c.execute("SELECT * FROM shop_orders WHERE id=?", (oid,)).fetchone(); c.close(); return r
+
+def db_order_update_status(oid, s):
+    c = db_conn(); c.execute("UPDATE shop_orders SET status=? WHERE id=?", (s, oid)); c.commit(); c.close()
+
+def db_get_recent_orders(limit=20):
+    c = db_conn(); r = c.execute("SELECT * FROM shop_orders ORDER BY id DESC LIMIT ?", (limit,)).fetchall(); c.close(); return r
+
+# ==================== CHANNEL SUBSCRIPTION ====================
+SUB_REQUIRED_TEXT = f"Чтобы играть, подпишитесь на канал: {CHANNEL_URL}"
+
+def channel_sub_kb(check_callback: str = "check_sub"):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Подписаться на канал", url=CHANNEL_URL)],
+        [InlineKeyboardButton(text="✅ Я подписался", callback_data=check_callback)],
+    ])
+
+async def is_user_subscribed(bot: Bot, user_id: int) -> bool:
+    if is_admin(user_id):
+        return True
+    chat_ref = CHANNEL_ID if CHANNEL_ID is not None else f"@{CHANNEL_USERNAME}"
+    try:
+        member = await bot.get_chat_member(chat_id=chat_ref, user_id=user_id)
+        if member.status in (
+            ChatMemberStatus.MEMBER,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.CREATOR,
+        ):
+            return True
+        if member.status == ChatMemberStatus.RESTRICTED and getattr(member, "is_member", False):
+            return True
+        return False
+    except (TelegramBadRequest, TelegramForbiddenError) as e:
+        logging.error(
+            f"Ошибка проверки подписки в {chat_ref} для {user_id}: {e}. "
+            "Убедитесь, что бот добавлен администратором в канал!"
+        )
+        return False
+    except Exception as e:
+        logging.error(f"Неизвестная ошибка get_chat_member для {user_id}: {e}")
+        return False
+
+# ==================== MIDDLEWARES ====================
+class BanMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event: TelegramObject, data: dict):
+        user = data.get("event_from_user")
+        if user and not is_admin(user.id):
+            if is_post_reg_blacklisted(user.id):
+                if isinstance(event, CallbackQuery):
+                    await event.answer("Бот временно не доступен", show_alert=True)
+                elif isinstance(event, Message):
+                    await event.answer("Бот временно не доступен")
+                return
+
+            u = db_get_user(user.id)
+            if u and u["banned"]:
+                if isinstance(event, CallbackQuery):
+                    await event.answer("⛔ Вы заблокированы в боте.", show_alert=True)
+                elif isinstance(event, Message):
+                    await event.answer(f"⛔ Ваш аккаунт заблокирован. По вопросам разблокировки: @{ADMIN_USERNAME}")
+                return
+        return await handler(event, data)
+
+class SubscriptionMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event: TelegramObject, data: dict):
+        user = data.get("event_from_user")
+        bot: Bot = data.get("bot") or getattr(event, "bot", None)
+        if user and bot and not is_admin(user.id):
+            if is_in_reg_blacklist(user.id):
+                u = db_get_user(user.id)
+                if not u or not u["registered"]:
+                    if isinstance(event, CallbackQuery):
+                        await event.answer("Регистрация временно не доступна", show_alert=True)
+                    elif isinstance(event, Message):
+                        await event.answer("Регистрация временно не доступна")
+                    return
+
+            if isinstance(event, CallbackQuery) and event.data in {"check_sub", "reg_check_sub"}:
+                return await handler(event, data)
+            if isinstance(event, Message) and event.text and event.text.startswith("/start"):
+                return await handler(event, data)
+
+            subscribed = await is_user_subscribed(bot, user.id)
+            if not subscribed:
+                if isinstance(event, CallbackQuery):
+                    await event.answer(SUB_REQUIRED_TEXT, show_alert=True)
+                    try:
+                        await event.message.answer(SUB_REQUIRED_TEXT, reply_markup=channel_sub_kb("check_sub"))
+                    except Exception:
+                        pass
+                elif isinstance(event, Message):
+                    await event.answer(SUB_REQUIRED_TEXT, reply_markup=channel_sub_kb("check_sub"))
+                return
+        return await handler(event, data)
+
+# ==================== KEYBOARDS ====================
+def main_menu_kb(uid: int):
+    rows = [
+        [InlineKeyboardButton(text="🎯 События", callback_data="menu_main")],
+        [InlineKeyboardButton(text="⚔️ Игра 1 на 1", callback_data="menu_pvp")],
+        [InlineKeyboardButton(text="🎲 Одиночные игры", callback_data="menu_single")],
+        [InlineKeyboardButton(text="🏪 Маркет", callback_data="menu_market")],
+        [InlineKeyboardButton(text="🎟 Промокод", callback_data="menu_promo")],
+        [InlineKeyboardButton(text="💰 Пополнить", callback_data="menu_deposit")],
+        [InlineKeyboardButton(text="👤 Профиль", callback_data="menu_profile")],
+        [InlineKeyboardButton(text="📜 Правила", callback_data="menu_rules")],
+    ]
+    if is_admin(uid):
+        rows.append([InlineKeyboardButton(text="🛠 Админ меню", callback_data="menu_admin")])
+    elif is_helper(uid):
+        rows.append([InlineKeyboardButton(text="🤝 Панель помощника", callback_data="menu_helper")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def single_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎰 Рулетка", callback_data="single_info_roulette")],
+        [InlineKeyboardButton(text="🚀 Ракетка", callback_data="single_info_rocket")],
+        [InlineKeyboardButton(text="⬆️ Upgrader", callback_data="single_info_upgrader")],
+        [InlineKeyboardButton(text="🎲 Кубик", callback_data="single_info_dice_single")],
+        [InlineKeyboardButton(text="💣 Сапёр", callback_data="single_info_mines_single")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")],
+    ])
+
+def pvp_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✊✌️✋ КНБ", callback_data="pvp_info_rps")],
+        [InlineKeyboardButton(text="🪙 Орёл и решка", callback_data="pvp_info_coin")],
+        [InlineKeyboardButton(text="🔫 Back Shot Roulette", callback_data="pvp_info_buckshot")],
+        [InlineKeyboardButton(text="🎲 Кубик 1 на 1", callback_data="pvp_info_pvp_dice")],
+        [InlineKeyboardButton(text="🔢 Чёт / Нечет", callback_data="pvp_info_pvp_oddeven")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")],
+    ])
+
+def stop_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛑 СТОП", callback_data="rocket_stop")]])
+
+def rocket_end_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔁 Ещё раз", callback_data="rocket_start")],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="back_menu")],
+    ])
+
+def get_menu_photo():
+    if os.path.exists(MENU_IMAGE_PATH):
+        return FSInputFile(MENU_IMAGE_PATH)
+    return None
+
+async def safe_edit(cq: CallbackQuery, text, reply_markup=None):
+    try:
+        await cq.message.edit_text(text, reply_markup=reply_markup)
+    except Exception:
+        try: await cq.message.delete()
+        except Exception: pass
+        await cq.bot.send_message(cq.from_user.id, text, reply_markup=reply_markup)
+
+async def show_main_menu(bot, uid, delete_msg=None, text="Главное меню:"):
+    kb = main_menu_kb(uid)
+    if delete_msg:
+        try: await delete_msg.delete()
+        except: pass
+    photo = get_menu_photo()
+    if photo:
+        try:
+            await bot.send_photo(uid, photo, caption=text, reply_markup=kb)
+            return
+        except Exception as e:
+            logging.warning(f"send_photo main menu failed: {e}")
+    await bot.send_message(uid, text, reply_markup=kb)
+
+# ==================== FSM ====================
+class Reg(StatesGroup):
+    channel = State(); phone = State(); bank = State(); agree = State()
+
+class BetState(StatesGroup):
+    amount = State()
+
+class DepositState(StatesGroup):
+    amount = State()
+
+class WithdrawState(StatesGroup):
+    method = State()
+    amount = State()
+
+class PvPInvite(StatesGroup):
+    opponent = State()
+
+class PvPBet(StatesGroup):
+    amount = State()
+    counter = State()
+
+class PromoState(StatesGroup):
+    code = State()
+
+class RouletteState(StatesGroup):
+    amount = State()
+    color = State()
+
+class RocketState(StatesGroup):
+    amount = State()
+
+class UpgraderState(StatesGroup):
+    amount = State()
+    target = State()
+
+class DiceSingleState(StatesGroup):
+    amount = State()
+    pick = State()
+
+class MinesSingleState(StatesGroup):
+    amount = State()
+    cell = State()
+
+class MarketCreate(StatesGroup):
+    name_desc = State()
+    prices = State()
+
+class MarketOrder(StatesGroup):
+    quantity = State()
+    confirm = State()
+
+class MarketEdit(StatesGroup):
+    name_desc = State()
+    prices = State()
+
+class AnonChatState(StatesGroup):
+    order_id = State()
+    message = State()
+
+class StaffBroadcast(StatesGroup):
+    title_desc = State()
+    photo = State()
+
+class StaffUserHistory(StatesGroup):
+    query = State()
+
+class StaffRegBlacklist(StatesGroup):
+    user_query = State()
+
+class StaffCreateEvent(StatesGroup):
+    params = State()
+
+class AdminBalanceEdit(StatesGroup):
+    user_query = State()
+    delta = State()
+
+class AdminBanManage(StatesGroup):
+    user_query = State()
+
+class AdminHelperManage(StatesGroup):
+    user_query = State()
+
+class AdminPromoCreate(StatesGroup):
+    input_data = State()
+
+invites = {}
+active_games = {}
+rocket_games = {}
+coin_games = {}
+buckshot_games = {}
+pvp_dice_games = {}
+oddeven_games = {}
+_kmn_file_id = None
+
+def cleanup_game_by_id(gid: str):
+    g = active_games.pop(gid, None)
+    if g and g.get("task"):
+        try:
+            g["task"].cancel()
+        except Exception:
+            pass
+    coin_games.pop(gid, None)
+    buckshot_games.pop(gid, None)
+    pvp_dice_games.pop(gid, None)
+    oddeven_games.pop(gid, None)
+
+def cleanup_user_games(uid: int):
+    rocket_games.pop(uid, None)
+    for store_name, store in (
+        ("rps", active_games),
+        ("coin", coin_games),
+        ("buckshot", buckshot_games),
+        ("pvp_dice", pvp_dice_games),
+        ("oddeven", oddeven_games),
+    ):
+        to_del = [gid for gid, g in store.items() if uid in (g.get("p1"), g.get("p2"))]
+        for gid in to_del:
+            g = store.pop(gid, None)
+            if store_name == "rps" and g and g.get("task"):
+                try:
+                    g["task"].cancel()
+                except Exception:
+                    pass
+
+def is_user_in_game(uid: int) -> bool:
+    if uid in rocket_games and not rocket_games[uid].get("finished"):
+        return True
+    for g in active_games.values():
+        if uid in (g.get("p1"), g.get("p2")):
+            return True
+    for g in coin_games.values():
+        if uid in (g.get("p1"), g.get("p2")):
+            return True
+    for g in buckshot_games.values():
+        if uid in (g.get("p1"), g.get("p2")) and not g.get("game_over"):
+            return True
+    for g in pvp_dice_games.values():
+        if uid in (g.get("p1"), g.get("p2")) and not g.get("resolved"):
+            return True
+    for g in oddeven_games.values():
+        if uid in (g.get("p1"), g.get("p2")):
+            return True
+    return False
+
+router = Router()
+
+# ==================== REFERRALS ====================
+def _extract_referrer_id(text: str | None, user_id: int) -> int | None:
+    if not text:
+        return None
+    parts = text.strip().split(maxsplit=1)
+    if len(parts) < 2:
+        return None
+    payload = parts[1].strip()
+    if payload.startswith("ref_") and payload[4:].isdigit():
+        ref_id = int(payload[4:])
+        if ref_id != user_id and ref_id > 0:
+            return ref_id
+    return None
+
+async def _process_referral_on_register(bot: Bot, uid: int):
+    ref_id = db_claim_referral_reward(uid)
+    if ref_id:
+        u = db_get_user(uid)
+        uname = f"@{u['username']}" if u and u["username"] else f"user_{uid}"
+        ref_user = db_get_user(ref_id)
+        new_bal = ref_user["balance"] if ref_user else 0.0
+        try:
+            await bot.send_message(
+                ref_id,
+                f"👥 По вашей реферальной ссылке зарегистрировался игрок {uname}!\n"
+                f"Начислено: <b>+{REFERRAL_REWARD:.0f}₽</b>\n"
+                f"💵 Баланс: <b>{new_bal:.2f}₽</b>"
+            )
+        except Exception:
+            pass
+
+# ==================== SUBSCRIPTION CHECK CALLBACKS ====================
+async def _prompt_reg_phone(bot: Bot, uid: int, state: FSMContext):
+    if is_in_reg_blacklist(uid):
+        await state.clear()
+        await bot.send_message(uid, "Регистрация временно не доступна")
+        return
+    await state.set_state(Reg.phone)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="📱 Отправить телефон", request_contact=True)]],
+        resize_keyboard=True, one_time_keyboard=True
+    )
+    await bot.send_message(
+        uid,
+        "✅ Подписка подтверждена! Начнём регистрацию.\n\n"
+        "1️⃣ Введите ваш номер телефона или отправьте кнопкой (он будет использоватся для вывода средств):",
+        reply_markup=kb
+    )
+
+@router.callback_query(F.data == "reg_check_sub")
+async def reg_check_sub(cq: CallbackQuery, state: FSMContext):
+    if is_in_reg_blacklist(cq.from_user.id):
+        await state.clear()
+        await cq.answer("Регистрация временно не доступна", show_alert=True)
+        return
+    if not await is_user_subscribed(cq.bot, cq.from_user.id):
+        await cq.answer(SUB_REQUIRED_TEXT, show_alert=True)
+        return
+    await cq.answer("Подписка подтверждена ✅")
+    try: await cq.message.delete()
+    except: pass
+    await _prompt_reg_phone(cq.bot, cq.from_user.id, state)
+
+@router.callback_query(F.data == "check_sub")
+async def check_sub(cq: CallbackQuery, state: FSMContext):
+    if not await is_user_subscribed(cq.bot, cq.from_user.id):
+        await cq.answer(SUB_REQUIRED_TEXT, show_alert=True)
+        return
+    await cq.answer("Подписка подтверждена ✅")
+    try: await cq.message.delete()
+    except: pass
+    u = db_get_user(cq.from_user.id)
+    if u and u["registered"]:
+        await show_main_menu(
+            cq.bot, cq.from_user.id,
+            text="✅ Подписка подтверждена!\n\nГлавное меню:"
+        )
+    else:
+        await _prompt_reg_phone(cq.bot, cq.from_user.id, state)
+
+# ==================== COMMANDS ====================
+@router.message(CommandStart())
+async def cmd_start(msg: Message, state: FSMContext):
+    await state.clear()
+    uid = msg.from_user.id
+    if is_in_reg_blacklist(uid):
+        u = db_get_user(uid)
+        if not u or not u["registered"]:
+            await msg.answer("Регистрация временно не доступна")
+            return
+        if not is_admin(uid):
+            await msg.answer("Бот временно не доступен")
+            return
+
+    ref_id = _extract_referrer_id(msg.text, uid)
+    if ref_id:
+        db_set_referrer(uid, ref_id)
+
+    u = db_get_user(uid)
+    if u and u["registered"]:
+        if not await is_user_subscribed(msg.bot, uid):
+            await msg.answer(SUB_REQUIRED_TEXT, reply_markup=channel_sub_kb("check_sub"))
+            return
+        await show_main_menu(
+            msg.bot, uid,
+            text=f"👋 С возвращением, @{msg.from_user.username or msg.from_user.first_name}!\n\nГлавное меню:"
+        )
+        return
+
+    if not await is_user_subscribed(msg.bot, uid):
+        await state.set_state(Reg.channel)
+        await msg.answer(
+            "Добро пожаловать! Перед регистрацией подпишитесь на наш канал — это обязательно для работы бота:\n"
+            f"{CHANNEL_URL}\n\n"
+            "После подписки нажмите кнопку «✅ Я подписался».",
+            reply_markup=channel_sub_kb("reg_check_sub")
+        )
+        return
+
+    await _prompt_reg_phone(msg.bot, uid, state)
+
+@router.message(Command("cancel"))
+async def cmd_cancel(msg: Message, state: FSMContext):
+    await state.clear()
+    await show_main_menu(msg.bot, msg.from_user.id, text="Отменено. Главное меню:")
+
+async def _cancel_event_logic(bot: Bot, ev_row) -> tuple[bool, str]:
+    if not ev_row:
+        return False, "Событие не найдено."
+    if ev_row["status"] != "open":
+        return False, f"Событие уже имеет статус «{ev_row['status']}»."
+    bets = db_get_event_bets(ev_row["id"])
+    refunded_users = 0
+    refunded_sum = 0.0
+    for b in bets:
+        amt = round(float(b["amount"]), 2)
+        db_change_balance(b["user_id"], amt)
+        db_update_bet_status(b["id"], "refunded")
+        refunded_users += 1
+        refunded_sum = round(refunded_sum + amt, 2)
+        try:
+            await bot.send_message(
+                b["user_id"],
+                f"↩️ Событие «<b>{ev_row['name']}</b>» отменено. Ваша ставка <b>{amt:.2f}₽</b> возвращена на баланс."
+            )
+        except Exception:
+            pass
+    db_cancel_event(ev_row["id"])
+    return True, f"✅ Событие «{ev_row['name']}» отменено. Возвращено ставок: {refunded_users} на сумму {refunded_sum:.2f}₽."
+
+@router.message(Command("create"))
+async def cmd_create(msg: Message):
+    if not can_manage_events_or_announce(msg.from_user.id):
+        await msg.answer("⛔ Нет прав."); return
+    parts = msg.text.split()[1:]
+    if len(parts) != 5:
+        await msg.answer("Формат: /create название_события вариант1 вариант2 коэф1 коэф2"); return
+    name, o1, o2, c1s, c2s = parts
+    name = name.replace("_", " "); o1 = o1.replace("_", " "); o2 = o2.replace("_", " ")
+    try: c1 = float(c1s.replace(",", ".")); c2 = float(c2s.replace(",", "."))
+    except: await msg.answer("Коэфы должны быть числами."); return
+    if db_get_event_by_name(name):
+        await msg.answer("Событие с таким названием уже есть."); return
+    db_create_event(name, o1, o2, c1, c2)
+    await msg.answer(f"✅ Событие «{name}» создано:\n1) {o1} — x{c1}\n2) {o2} — x{c2}")
+
+@router.message(Command("win"))
+async def cmd_win(msg: Message):
+    if not can_manage_events_or_announce(msg.from_user.id):
+        await msg.answer("⛔ Нет прав."); return
+    parts = msg.text.split(maxsplit=2)
+    if len(parts) < 3:
+        await msg.answer("Формат: /win название_события название_выигравшего"); return
+    name = parts[1].replace("_", " "); winner_name = parts[2].replace("_", " ")
+    ev = db_get_event_by_name(name)
+    if not ev: await msg.answer("Событие не найдено."); return
+    if ev["status"] != "open": await msg.answer("Уже закрыто или отменено."); return
+    if winner_name == ev["opt1"]: w, coef = 1, ev["coef1"]
+    elif winner_name == ev["opt2"]: w, coef = 2, ev["coef2"]
+    else: await msg.answer("Вариант не найден."); return
+    bets = db_get_event_bets(ev["id"]); win_count = 0
+    for b in bets:
+        if b["option"] == w:
+            payout = round(b["amount"] * coef, 2)
+            db_change_balance(b["user_id"], payout)
+            db_update_bet_status(b["id"], "win")
+            try: await msg.bot.send_message(b["user_id"], f"🎉 Ставка на «{name}» выиграла! +{payout:.2f}₽")
+            except: pass
+            win_count += 1
+        else:
+            db_update_bet_status(b["id"], "lose")
+            try: await msg.bot.send_message(b["user_id"], f"😢 Ставка на «{name}» проиграла.")
+            except: pass
+    db_close_event(ev["id"], w)
+    await msg.answer(f"✅ «{name}» закрыто. Победителей: {win_count}")
+
+@router.message(Command("cancel_event"))
+async def cmd_cancel_event(msg: Message):
+    if not can_manage_events_or_announce(msg.from_user.id):
+        await msg.answer("⛔ Нет прав."); return
+    parts = msg.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await msg.answer("Формат: /cancel_event название_события"); return
+    name = parts[1].strip().replace("_", " ")
+    ev = db_get_event_by_name(name)
+    ok, res_text = await _cancel_event_logic(msg.bot, ev)
+    await msg.answer(res_text)
+
+@router.message(Command("promo_add"))
+async def cmd_promo_add(msg: Message):
+    if not is_admin(msg.from_user.id):
+        await msg.answer("⛔"); return
+    parts = msg.text.split()
+    if len(parts) not in (3, 4):
+        await msg.answer(
+            "Формат: <code>/promo_add КОД СУММА [СРОК]</code>\n"
+            "Срок опционален: <code>30m</code> (минут) или <code>7d</code> (дней).\n"
+            "Пример: <code>/promo_add VIP100 100 3d</code> или <code>/promo_add FAST50 50 45m</code>"
+        )
+        return
+    code = parts[1].upper()
+    try:
+        amount = float(parts[2].replace(",", "."))
+    except ValueError:
+        await msg.answer("Сумма должна быть числом."); return
+    if amount <= 0:
+        await msg.answer("Сумма должна быть > 0."); return
+    expires_at = None
+    dur_label = "бессрочно"
+    if len(parts) == 4:
+        sec = parse_duration_arg(parts[3])
+        if sec is None:
+            await msg.answer("Неверный срок. Укажите минуты (например <code>30m</code>) или дни (например <code>7d</code>)."); return
+        expires_at = time.time() + sec
+        dur_label = parts[3].strip()
+    if db_promo_add(code, amount, expires_at):
+        await msg.answer(f"✅ Промокод <code>{code}</code> на <b>{amount:.2f}₽</b> создан (срок: {dur_label}).")
+    else:
+        await msg.answer("Такой промокод уже существует.")
+
+@router.message(Command("promo_del"))
+async def cmd_promo_del(msg: Message):
+    if not is_admin(msg.from_user.id):
+        await msg.answer("⛔"); return
+    parts = msg.text.split()
+    if len(parts) != 2:
+        await msg.answer("Формат: /promo_del КОД"); return
+    code = parts[1].upper()
+    p = db_promo_get(code)
+    if not p:
+        await msg.answer("Промокод не найден."); return
+    db_promo_del(p["id"])
+    await msg.answer(f"✅ Промокод <code>{code}</code> удалён.")
+
+@router.message(Command("promo_list"))
+async def cmd_promo_list(msg: Message):
+    if not is_admin(msg.from_user.id):
+        await msg.answer("⛔"); return
+    promos = db_promo_list()
+    if not promos:
+        await msg.answer("Нет промокодов."); return
+    text = "🎟 <b>Промокоды:</b>\n\n"
+    for p in promos:
+        text += f"<code>{p['code']}</code> → <b>{p['amount']:.2f}₽</b> ({format_promo_expiry(p['expires_at'])})\n"
+    await msg.answer(text)
+
+# ==================== REGISTRATION ====================
+@router.message(Reg.channel)
+async def reg_channel_wait(msg: Message, state: FSMContext):
+    if is_in_reg_blacklist(msg.from_user.id):
+        await state.clear()
+        await msg.answer("Регистрация временно не доступна")
+        return
+    if await is_user_subscribed(msg.bot, msg.from_user.id):
+        await _prompt_reg_phone(msg.bot, msg.from_user.id, state)
+        return
+    await msg.answer(
+        "Для продолжения регистрации подпишитесь на канал:\n"
+        f"{CHANNEL_URL}\n\nЗатем нажмите «✅ Я подписался».",
+        reply_markup=channel_sub_kb("reg_check_sub")
+    )
+
+@router.message(Reg.phone)
+async def reg_phone(msg: Message, state: FSMContext):
+    if is_in_reg_blacklist(msg.from_user.id):
+        await state.clear()
+        await msg.answer("Регистрация временно не доступна", reply_markup=ReplyKeyboardRemove())
+        return
+    if msg.contact:
+        phone = msg.contact.phone_number
+        if not phone.startswith("+"):
+            phone = "+" + phone
+    elif msg.text and msg.text.startswith("+"):
+        phone = msg.text.strip()
+    else:
+        await msg.answer("Введите номер в формате +7XXXXXXXXXX или отправьте контакт кнопкой."); return
+
+    norm_phone = normalize_phone(phone)
+    if len(re.sub(r"\D", "", norm_phone)) < 7:
+        await msg.answer("Некорректный номер телефона. Попробуйте ещё раз."); return
+
+    if db_phone_exists(norm_phone, exclude_uid=msg.from_user.id):
+        await msg.answer("❌ Пользователь с таким номером телефона уже зарегистрирован. Укажите другой номер.")
+        return
+
+    await state.update_data(phone=norm_phone)
+    await state.set_state(Reg.bank)
+    banks = ["Сбер", "Т-Банк", "Озон", "ВТБ", "Альфа"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=b, callback_data=f"bank_{b}")] for b in banks])
+    await msg.answer("2️⃣ Выберите ваш банк:", reply_markup=ReplyKeyboardRemove())
+    await msg.answer("Банк:", reply_markup=kb)
+
+@router.callback_query(Reg.bank, F.data.startswith("bank_"))
+async def reg_bank(cq: CallbackQuery, state: FSMContext):
+    if is_in_reg_blacklist(cq.from_user.id):
+        await state.clear()
+        await cq.answer("Регистрация временно не доступна", show_alert=True)
+        return
+    bank = cq.data[len("bank_"):]
+    await state.update_data(bank=bank, agreed=False)
+    await state.set_state(Reg.agree)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Я согласен с правилами", callback_data="rules_show")],
+        [InlineKeyboardButton(text="⬜ Поставить галочку", callback_data="rules_check")],
+        [InlineKeyboardButton(text="➡️ Далее", callback_data="rules_next")],
+    ])
+    await cq.message.edit_text("3️⃣ Нажмите на текст «Я согласен с правилами», затем поставьте галочку и «Далее».", reply_markup=kb)
+    await cq.answer()
+
+@router.callback_query(F.data == "rules_show")
+async def rules_show(cq: CallbackQuery):
+    await cq.message.answer(RULES_TEXT); await cq.answer()
+
+@router.callback_query(F.data == "rules_check")
+async def rules_check(cq: CallbackQuery, state: FSMContext):
+    if (await state.get_state()) != Reg.agree.state:
+        await cq.answer("Неактуально", show_alert=True); return
+    await state.update_data(agreed=True)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Я согласен с правилами", callback_data="rules_show")],
+        [InlineKeyboardButton(text="✅ Галочка поставлена", callback_data="rules_check")],
+        [InlineKeyboardButton(text="➡️ Далее", callback_data="rules_next")],
+    ])
+    try: await cq.message.edit_reply_markup(reply_markup=kb)
+    except: pass
+    await cq.answer("Галочка поставлена ✅")
+
+@router.callback_query(F.data == "rules_next")
+async def rules_next(cq: CallbackQuery, state: FSMContext):
+    if (await state.get_state()) != Reg.agree.state:
+        await cq.answer("Неактуально", show_alert=True); return
+    if is_in_reg_blacklist(cq.from_user.id):
+        await state.clear()
+        await cq.answer("Регистрация временно не доступна", show_alert=True)
+        return
+    data = await state.get_data()
+    if not data.get("agreed"):
+        await cq.answer("Сначала поставьте галочку!", show_alert=True); return
+    if db_phone_exists(data["phone"], exclude_uid=cq.from_user.id):
+        await cq.answer("Этот номер уже зарегистрирован!", show_alert=True); return
+    db_save_user(cq.from_user.id, cq.from_user.username, data["phone"], data["bank"])
+    await state.clear()
+    await _process_referral_on_register(cq.bot, cq.from_user.id)
+    await cq.message.edit_text("✅ Регистрация завершена!")
+    await show_main_menu(cq.bot, cq.from_user.id, text="Главное меню:")
+    await cq.answer()
+
+# ==================== MAIN MENU ====================
+@router.callback_query(F.data == "back_menu")
+async def back_menu(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_main_menu(cq.bot, cq.from_user.id, delete_msg=cq.message)
+    await cq.answer()
+
+@router.callback_query(F.data == "menu_rules")
+async def menu_rules(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")]])
+    await safe_edit(cq, RULES_TEXT, reply_markup=kb)
+    await cq.answer()
+
+@router.callback_query(F.data == "menu_main")
+async def menu_main(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    events = db_get_open_events()
+    if not events:
+        await safe_edit(cq, "📊 Активных событий пока нет.", reply_markup=main_menu_kb(cq.from_user.id))
+        await cq.answer(); return
+    rows = [[InlineKeyboardButton(text=f"🎯 {e['name']}", callback_data=f"ev_{e['id']}")] for e in events]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")])
+    await safe_edit(cq, "🎯 <b>События</b>\n\nВыберите событие:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("ev_"))
+async def event_view(cq: CallbackQuery):
+    eid = int(cq.data.split("_")[1])
+    ev = db_get_event(eid)
+    if not ev or ev["status"] != "open":
+        await cq.answer("Событие недоступно", show_alert=True); return
+    text = f"🎯 <b>{ev['name']}</b>\n\n1️⃣ {ev['opt1']} — <b>x{ev['coef1']}</b>\n2️⃣ {ev['opt2']} — <b>x{ev['coef2']}</b>\n\nВыберите вариант:"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"1️⃣ {ev['opt1']} x{ev['coef1']}", callback_data=f"bet_{eid}_1")],
+        [InlineKeyboardButton(text=f"2️⃣ {ev['opt2']} x{ev['coef2']}", callback_data=f"bet_{eid}_2")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_main")],
+    ])
+    await safe_edit(cq, text, reply_markup=kb); await cq.answer()
+
+@router.callback_query(F.data.startswith("bet_"))
+async def bet_choose(cq: CallbackQuery, state: FSMContext):
+    _, eid_s, opt_s = cq.data.split("_"); eid = int(eid_s); opt = int(opt_s)
+    ev = db_get_event(eid)
+    if not ev or ev["status"] != "open":
+        await cq.answer("Событие недоступно", show_alert=True); return
+    coef = ev["coef1"] if opt == 1 else ev["coef2"]
+    optname = ev["opt1"] if opt == 1 else ev["opt2"]
+    await state.update_data(bet_eid=eid, bet_opt=opt, bet_coef=coef, bet_optname=optname)
+    await state.set_state(BetState.amount)
+    await cq.message.answer(f"Вы выбрали: «{optname}» (x{coef}).\n\n💰 Введите сумму ставки (мин. {MIN_BET}₽):")
+    await cq.answer()
+
+@router.message(BetState.amount)
+async def bet_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_BET:
+        await msg.answer(f"Минимальная ставка {MIN_BET}₽."); return
+    data = await state.get_data()
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+    db_change_balance(msg.from_user.id, -amount)
+    db_create_bet(msg.from_user.id, data["bet_eid"], data["bet_opt"], amount)
+    await state.clear()
+    await show_main_menu(msg.bot, msg.from_user.id, text=f"✅ Ставка {amount:.2f}₽ на «{data['bet_optname']}» принята!\n\nГлавное меню:")
+
+# ==================== DEPOSIT ====================
+@router.callback_query(F.data == "menu_deposit")
+async def menu_deposit(cq: CallbackQuery, state: FSMContext):
+    await state.clear(); await state.set_state(DepositState.amount)
+    await safe_edit(cq,
+        f"💰 Выберите сумму пополнения (мин. {MIN_DEPOSIT}₽).\n\n⚠️ При пополнении оплатите сверху 10%.\n\nВведите сумму:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")]]))
+    await cq.answer()
+
+@router.message(DepositState.amount)
+async def deposit_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_DEPOSIT:
+        await msg.answer(f"Минимум {MIN_DEPOSIT}₽."); return
+    total = round(amount * (1 + DEPOSIT_FEE), 2)
+    await state.update_data(dep_amount=amount, dep_total=total)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Я перевел", callback_data="deposit_paid")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")],
+    ])
+    pay_line = f"<code>{PAY_PHONE}</code>\n\n" if PAY_PHONE else ""
+    await msg.answer(
+        f"💳 Переведите средства:\n{pay_line}"
+        f"Сумма к переводу: <b>{total:.2f}₽</b> (в т.ч. +10%)\n"
+        f"К зачислению: <b>{amount:.2f}₽</b>\n\nПосле перевода нажмите «Я перевел». Этот способ пополнения временный.",
+        reply_markup=kb)
+
+@router.callback_query(F.data == "deposit_paid")
+async def deposit_paid(cq: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if "dep_amount" not in data:
+        await cq.answer("Сессия истекла, начните заново", show_alert=True); return
+    amount = data["dep_amount"]
+    dep_id = db_create_deposit(cq.from_user.id, amount)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"dep_ok_{dep_id}")],
+        [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"dep_no_{dep_id}")],
+    ])
+    uname = cq.from_user.username or f"user_{cq.from_user.id}"
+    if ADMIN_ID:
+        await cq.bot.send_message(ADMIN_ID, f"💸 Заявка на пополнение\nПользователь: @{uname}\nСумма: {amount:.2f}₽", reply_markup=kb)
+    await safe_edit(cq, "⏳ Пополнение на проверке, ожидайте. Проверка до 30 минут.", reply_markup=None)
+    await state.clear(); await cq.answer()
+
+@router.callback_query(F.data.startswith("dep_ok_"))
+async def dep_ok(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    dep_id = int(cq.data.split("_")[2]); d = db_get_deposit(dep_id)
+    if not d or d["status"] != "pending":
+        await cq.answer("Уже обработано", show_alert=True); return
+    db_update_deposit_status(dep_id, "approved")
+    db_change_balance(d["user_id"], d["amount"])
+    try: await cq.bot.send_message(d["user_id"], f"✅ Пополнение на {d['amount']:.2f}₽ подтверждено!")
+    except: pass
+    await cq.message.edit_text((cq.message.text or "") + "\n\n✅ Подтверждено"); await cq.answer()
+
+@router.callback_query(F.data.startswith("dep_no_"))
+async def dep_no(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    dep_id = int(cq.data.split("_")[2]); d = db_get_deposit(dep_id)
+    if not d or d["status"] != "pending":
+        await cq.answer("Уже обработано", show_alert=True); return
+    db_update_deposit_status(dep_id, "declined")
+    try: await cq.bot.send_message(d["user_id"], f"❌ Оплата не пришла. Если это ошибка — напишите админу @{ADMIN_USERNAME}")
+    except: pass
+    await cq.message.edit_text((cq.message.text or "") + "\n\n❌ Отклонено"); await cq.answer()
+
+# ==================== PROFILE & WITHDRAW & REFERRAL ====================
+@router.callback_query(F.data == "menu_profile")
+async def menu_profile(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    u = db_get_user(cq.from_user.id)
+    uname = cq.from_user.username or cq.from_user.first_name
+    role_line = "\nРоль: <b>Помощник</b>" if is_helper(cq.from_user.id) else ""
+    text = (f"👤 Профиль\n\nНик: @{uname}\nТелефон: {u['phone']}\nБанк: {u['bank']}{role_line}\n"
+            f"💵 Баланс: <b>{u['balance']:.2f}₽</b>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💸 Вывести средства", callback_data="withdraw_start")],
+        [InlineKeyboardButton(text="👥 Реферальная система", callback_data="referral_menu")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")],
+    ])
+    sent_photo = False
+    try:
+        photos = await cq.bot.get_user_profile_photos(cq.from_user.id, limit=1)
+        if photos.total_count > 0:
+            file_id = photos.photos[0][-1].file_id
+            await cq.message.answer_photo(file_id, caption=text, reply_markup=kb)
+            try: await cq.message.delete()
+            except: pass
+            sent_photo = True
+    except Exception as e:
+        logging.warning(f"avatar error: {e}")
+    if not sent_photo:
+        await safe_edit(cq, text, reply_markup=kb)
+    await cq.answer()
+
+@router.callback_query(F.data == "referral_menu")
+async def referral_menu(cq: CallbackQuery):
+    me = await cq.bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start=ref_{cq.from_user.id}"
+    refs_count = db_get_referral_count(cq.from_user.id)
+    earned = round(refs_count * REFERRAL_REWARD, 2)
+    text = (
+        "👥 <b>Реферальная система</b>\n\n"
+        f"За каждого приглашённого игрока вы получаете <b>{REFERRAL_REWARD:.0f}₽</b> на баланс "
+        f"после завершения им регистрации.\n\n"
+        f"👤 Приглашено игроков: <b>{refs_count}</b>\n"
+        f"💰 Заработано по рефералам: <b>{earned:.2f}₽</b>\n\n"
+        f"🔗 Ваша реферальная ссылка:\n<code>{ref_link}</code>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Назад в профиль", callback_data="menu_profile")],
+    ])
+    await safe_edit(cq, text, reply_markup=kb)
+    await cq.answer()
+
+@router.callback_query(F.data == "withdraw_start")
+async def withdraw_start(cq: CallbackQuery, state: FSMContext):
+    await state.set_state(WithdrawState.method)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💳 На карту / СБП", callback_data="wd_method_bank")],
+        [InlineKeyboardButton(text=f"⭐ Telegram Stars ({STAR_RATE_RUB}₽ = 1 ⭐)", callback_data="wd_method_stars")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_profile")],
+    ])
+    await cq.message.answer(
+        "💸 <b>Выберите способ вывода:</b>\n\n"
+        f"• 💳 На карту / СБП (мин. {MIN_WITHDRAW}₽, комиссия 10%)\n"
+        f"• ⭐ Telegram Stars — курс <b>{STAR_RATE_RUB}₽ = 1 ⭐</b> (мин. {MIN_WITHDRAW}₽, комиссия 10%)",
+        reply_markup=kb
+    )
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("wd_method_"))
+async def withdraw_method_chosen(cq: CallbackQuery, state: FSMContext):
+    method = cq.data[len("wd_method_"):]
+    if method not in {"bank", "stars"}:
+        await cq.answer("Неверный способ", show_alert=True); return
+    await state.update_data(wd_method=method)
+    await state.set_state(WithdrawState.amount)
+    if method == "stars":
+        await cq.message.answer(
+            f"⭐ <b>Вывод в Telegram Stars</b>\n"
+            f"Курс: <b>{STAR_RATE_RUB}₽ = 1 ⭐</b>\n"
+            f"Минимум: {MIN_WITHDRAW}₽. Комиссия: 10%.\n\n"
+            f"Введите сумму в рублях для вывода или /cancel:"
+        )
+    else:
+        await cq.message.answer(
+            f"💳 <b>Вывод на карту / СБП</b>\n"
+            f"Минимум: {MIN_WITHDRAW}₽. Комиссия: 10%.\n\n"
+            f"Введите сумму в рублях для вывода или /cancel:"
+        )
+    await cq.answer()
+
+@router.message(WithdrawState.amount)
+async def withdraw_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_WITHDRAW:
+        await msg.answer(f"Минимум {MIN_WITHDRAW}₽."); return
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+
+    data = await state.get_data()
+    method = data.get("wd_method", "bank")
+    to_send_rub = round(amount * (1 - WITHDRAW_FEE), 2)
+    db_change_balance(msg.from_user.id, -amount)
+    uname = msg.from_user.username or f"user_{msg.from_user.id}"
+
+    if method == "stars":
+        stars_count = round(to_send_rub / STAR_RATE_RUB, 2)
+        stars_int = int(to_send_rub // STAR_RATE_RUB)
+        wid = db_create_withdrawal(msg.from_user.id, to_send_rub, u["phone"], "Telegram Stars")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Сумма отправлена", callback_data=f"wd_paid_{wid}")],
+            [InlineKeyboardButton(text="❌ Отклонить вывод", callback_data=f"wd_no_{wid}")],
+        ])
+        if ADMIN_ID:
+            await msg.bot.send_message(
+                ADMIN_ID,
+                f"⭐ <b>Заявка на вывод в Telegram Stars</b>\n"
+                f"Пользователь: @{uname}\n"
+                f"Запрошено: {amount:.2f}₽ (комиссия 10%)\n"
+                f"К отправке: <b>{to_send_rub:.2f}₽</b> → <b>{stars_int} ⭐</b> (точно: {stars_count} ⭐ по курсу {STAR_RATE_RUB}₽ = 1 ⭐)",
+                reply_markup=kb
+            )
+        await state.clear()
+        await show_main_menu(
+            msg.bot, msg.from_user.id,
+            text=f"✅ Заявка на вывод {amount:.2f}₽ в Telegram Stars отправлена.\n"
+                 f"К получению: <b>{stars_int} ⭐</b> (по курсу {STAR_RATE_RUB}₽ = 1 ⭐, комиссия 10%)"
+        )
+    else:
+        wid = db_create_withdrawal(msg.from_user.id, to_send_rub, u["phone"], u["bank"])
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Сумма отправлена", callback_data=f"wd_paid_{wid}")],
+            [InlineKeyboardButton(text="❌ Отклонить вывод", callback_data=f"wd_no_{wid}")],
+        ])
+        if ADMIN_ID:
+            await msg.bot.send_message(
+                ADMIN_ID,
+                f"💸 Заявка на вывод\nПользователь: @{uname}\nСумма к отправке: {to_send_rub:.2f}₽ (запрошено {amount:.2f}₽, комиссия 10%)\nНомер: {u['phone']}\nБанк: {u['bank']}",
+                reply_markup=kb
+            )
+        await state.clear()
+        await show_main_menu(msg.bot, msg.from_user.id,
+                             text=f"✅ Заявка на вывод {amount:.2f}₽ отправлена.\nК получению: {to_send_rub:.2f}₽ (комиссия 10%)")
+
+@router.callback_query(F.data.startswith("wd_paid_"))
+async def wd_paid(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    wid = int(cq.data.split("_")[2]); w = db_get_withdrawal(wid)
+    if not w or w["status"] != "pending":
+        await cq.answer("Уже обработано", show_alert=True); return
+    db_update_withdrawal_status(wid, "paid")
+    try:
+        if w["bank"] == "Telegram Stars":
+            stars_int = int(w["amount"] // STAR_RATE_RUB)
+            await cq.bot.send_message(w["user_id"], f"✅ Вывод {w['amount']:.2f}₽ ({stars_int} ⭐) отправлен.")
+        else:
+            await cq.bot.send_message(w["user_id"], f"✅ Вывод {w['amount']:.2f}₽ отправлен.")
+    except: pass
+    await cq.message.edit_text((cq.message.text or "") + "\n\n✅ Сумма отправлена"); await cq.answer()
+
+@router.callback_query(F.data.startswith("wd_no_"))
+async def wd_no(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    wid = int(cq.data.split("_")[2]); w = db_get_withdrawal(wid)
+    if not w or w["status"] != "pending":
+        await cq.answer("Уже обработано", show_alert=True); return
+    refund_amount = round(float(w["amount"]) / (1 - WITHDRAW_FEE), 2)
+    db_update_withdrawal_status(wid, "declined")
+    db_change_balance(w["user_id"], refund_amount)
+    try:
+        await cq.bot.send_message(
+            w["user_id"],
+            f"❌ Заявка на вывод отклонена. Средства возвращены на баланс: <b>+{refund_amount:.2f}₽</b>."
+        )
+    except: pass
+    await cq.message.edit_text((cq.message.text or "") + f"\n\n❌ Вывод отклонён (возвращено {refund_amount:.2f}₽)"); await cq.answer()
+
+# ==================== PROMO (user) ====================
+@router.callback_query(F.data == "menu_promo")
+async def menu_promo(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(PromoState.code)
+    await safe_edit(cq,
+        "🎟 <b>Активация промокода</b>\n\nОтправьте промокод сообщением:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")]]))
+    await cq.answer()
+
+@router.message(PromoState.code)
+async def promo_enter(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите промокод текстом или /cancel."); return
+    code = msg.text.strip().upper()
+    p = db_promo_get(code)
+    if not p or not p["active"]:
+        await msg.answer("❌ Промокод не найден."); return
+    if p["expires_at"] is not None and time.time() > float(p["expires_at"]):
+        await msg.answer("❌ Срок действия этого промокода истёк."); return
+    if db_promo_used(msg.from_user.id, p["id"]):
+        await msg.answer("❌ Вы уже использовали этот промокод."); return
+    db_promo_mark(msg.from_user.id, p["id"])
+    db_change_balance(msg.from_user.id, p["amount"])
+    await state.clear()
+    u = db_get_user(msg.from_user.id)
+    await show_main_menu(msg.bot, msg.from_user.id,
+                         text=f"✅ Промокод активирован! +{p['amount']:.2f}₽\nБаланс: {u['balance']:.2f}₽")
+
+# ==================== SINGLE GAMES MENU ====================
+@router.callback_query(F.data == "menu_single")
+async def menu_single(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(cq, "🎲 <b>Одиночные игры</b>\n\nВыберите игру:", reply_markup=single_menu_kb())
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("single_info_"))
+async def single_info(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    game_type = cq.data[len("single_info_"):]
+    play_cb = {
+        "roulette": "roulette_start",
+        "rocket": "rocket_start",
+        "upgrader": "upgrader_start",
+        "dice_single": "dice_single_start",
+        "mines_single": "mines_single_start",
+    }[game_type]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="▶️ Играть", callback_data=play_cb)],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")],
+    ])
+    await safe_edit(cq, INSTRUCTIONS[game_type], reply_markup=kb)
+    await cq.answer()
+
+# ---------- Single: Dice ----------
+@router.callback_query(F.data == "dice_single_start")
+async def dice_single_start(cq: CallbackQuery, state: FSMContext):
+    await state.clear(); await state.set_state(DiceSingleState.amount)
+    await safe_edit(cq,
+        f"🎲 <b>Кубик</b>\n\nВведите сумму ставки (мин. {MIN_BET}₽):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")]]))
+    await cq.answer()
+
+@router.message(DiceSingleState.amount)
+async def dice_single_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_BET:
+        await msg.answer(f"Минимум {MIN_BET}₽."); return
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+    await state.update_data(dice_bet=amount)
+    await state.set_state(DiceSingleState.pick)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"📉 Меньше (1–3) ×{DICE_SINGLE_MULT}", callback_data="dice_pick_low")],
+        [InlineKeyboardButton(text=f"📈 Больше (4–6) ×{DICE_SINGLE_MULT}", callback_data="dice_pick_high")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")],
+    ])
+    await msg.answer(f"🎲 Ставка: <b>{amount:.2f}₽</b>\n\nВыберите диапазон:", reply_markup=kb)
+
+@router.callback_query(DiceSingleState.pick, F.data.startswith("dice_pick_"))
+async def dice_single_roll(cq: CallbackQuery, state: FSMContext):
+    pick = cq.data[len("dice_pick_"):]
+    data = await state.get_data()
+    amount = data.get("dice_bet")
+    if not amount or pick not in {"low", "high"}:
+        await cq.answer("Сессия истекла", show_alert=True); return
+    u = db_get_user(cq.from_user.id)
+    if u["balance"] < amount:
+        await cq.answer("Недостаточно средств", show_alert=True); return
+    db_change_balance(cq.from_user.id, -amount)
+    await state.clear()
+    await cq.answer("Бросаем кубик...")
+
+    rolled = random.randint(1, 6)
+    is_win = (pick == "low" and rolled <= 3) or (pick == "high" and rolled >= 4)
+
+    pick_label = "📉 Меньше (1–3)" if pick == "low" else "📈 Больше (4–6)"
+    for face in ["🎲", "🔄", "🎲"]:
+        try:
+            await cq.message.edit_text(f"🎲 <b>Бросаем кубик...</b>\n\nВаш выбор: {pick_label}\n\n{face}")
+        except: pass
+        await asyncio.sleep(0.28)
+
+    if is_win:
+        payout = round(amount * DICE_SINGLE_MULT, 2)
+        db_change_balance(cq.from_user.id, payout)
+        db_log_game(cq.from_user.id, "dice_single", amount, payout, f"pick={pick}, roll={rolled}")
+        new_bal = db_get_user(cq.from_user.id)["balance"]
+        text = (
+            f"🎉 <b>ПОБЕДА!</b>\n\n"
+            f"Выпало: <b>{rolled}</b>\n"
+            f"Ваш выбор: {pick_label}\n\n"
+            f"✅ Выигрыш: <b>+{payout:.2f}₽</b> (×{DICE_SINGLE_MULT})\n"
+            f"💵 Баланс: <b>{new_bal:.2f}₽</b>"
+        )
+    else:
+        db_log_game(cq.from_user.id, "dice_single", amount, 0.0, f"pick={pick}, roll={rolled}")
+        new_bal = db_get_user(cq.from_user.id)["balance"]
+        text = (
+            f"😢 <b>Проигрыш</b>\n\n"
+            f"Выпало: <b>{rolled}</b>\n"
+            f"Ваш выбор: {pick_label}\n\n"
+            f"❌ Потеряно: <b>-{amount:.2f}₽</b>\n"
+            f"💵 Баланс: <b>{new_bal:.2f}₽</b>"
+        )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔁 Ещё раз", callback_data="dice_single_start")],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="back_menu")],
+    ])
+    try: await cq.message.edit_text(text, reply_markup=kb)
+    except: await cq.bot.send_message(cq.from_user.id, text, reply_markup=kb)
+
+# ---------- Single: Mines ----------
+@router.callback_query(F.data == "mines_single_start")
+async def mines_single_start(cq: CallbackQuery, state: FSMContext):
+    await state.clear(); await state.set_state(MinesSingleState.amount)
+    await safe_edit(cq,
+        f"💣 <b>Сапёр</b>\n\nВведите сумму ставки (мин. {MIN_BET}₽):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")]]))
+    await cq.answer()
+
+@router.message(MinesSingleState.amount)
+async def mines_single_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_BET:
+        await msg.answer(f"Минимум {MIN_BET}₽."); return
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+    await state.update_data(mines_bet=amount)
+    await state.set_state(MinesSingleState.cell)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="1", callback_data="mine_cell_1"),
+            InlineKeyboardButton(text="2", callback_data="mine_cell_2"),
+            InlineKeyboardButton(text="3", callback_data="mine_cell_3"),
+        ],
+        [
+            InlineKeyboardButton(text="4", callback_data="mine_cell_4"),
+            InlineKeyboardButton(text="5", callback_data="mine_cell_5"),
+        ],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")],
+    ])
+    await msg.answer(
+        f"💣 Ставка: <b>{amount:.2f}₽</b>  •  Множитель: <b>×{MINES_SINGLE_MULT}</b>\n\n"
+        f"Выберите ячейку (1–5):",
+        reply_markup=kb)
+
+@router.callback_query(MinesSingleState.cell, F.data.startswith("mine_cell_"))
+async def mines_single_open(cq: CallbackQuery, state: FSMContext):
+    cell = int(cq.data[len("mine_cell_"):])
+    data = await state.get_data()
+    amount = data.get("mines_bet")
+    if not amount or cell not in {1, 2, 3, 4, 5}:
+        await cq.answer("Сессия истекла", show_alert=True); return
+    u = db_get_user(cq.from_user.id)
+    if u["balance"] < amount:
+        await cq.answer("Недостаточно средств", show_alert=True); return
+    db_change_balance(cq.from_user.id, -amount)
+    await state.clear()
+    await cq.answer("Открываем ячейку...")
+
+    mine_pos = random.randint(1, 5)
+    is_safe = (cell != mine_pos)
+
+    try:
+        await cq.message.edit_text(f"💣 <b>Проверяем ячейку #{cell}...</b>")
+    except: pass
+    await asyncio.sleep(0.35)
+
+    if is_safe:
+        payout = round(amount * MINES_SINGLE_MULT, 2)
+        db_change_balance(cq.from_user.id, payout)
+        db_log_game(cq.from_user.id, "mines_single", amount, payout, f"cell={cell}, mine={mine_pos}")
+        new_bal = db_get_user(cq.from_user.id)["balance"]
+        text = (
+            f"💎 <b>БЕЗОПАСНО!</b>\n\n"
+            f"Вы открыли ячейку <b>#{cell}</b> (мина была в #{mine_pos}).\n\n"
+            f"✅ Выигрыш: <b>+{payout:.2f}₽</b> (×{MINES_SINGLE_MULT})\n"
+            f"💵 Баланс: <b>{new_bal:.2f}₽</b>"
+        )
+    else:
+        db_log_game(cq.from_user.id, "mines_single", amount, 0.0, f"cell={cell}, mine={mine_pos}")
+        new_bal = db_get_user(cq.from_user.id)["balance"]
+        text = (
+            f"💥💣 <b>БА-БАХ! МИНА!</b>\n\n"
+            f"В ячейке <b>#{cell}</b> оказалась мина.\n\n"
+            f"❌ Потеряно: <b>-{amount:.2f}₽</b>\n"
+            f"💵 Баланс: <b>{new_bal:.2f}₽</b>"
+        )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔁 Ещё раз", callback_data="mines_single_start")],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="back_menu")],
+    ])
+    try: await cq.message.edit_text(text, reply_markup=kb)
+    except: await cq.bot.send_message(cq.from_user.id, text, reply_markup=kb)
+
+# ---------- Roulette ----------
+@router.callback_query(F.data == "roulette_start")
+async def roulette_start(cq: CallbackQuery, state: FSMContext):
+    await state.clear(); await state.set_state(RouletteState.amount)
+    await safe_edit(cq,
+        f"🎰 <b>Рулетка</b>\n\nВведите сумму ставки (мин. {MIN_BET}₽):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")]]))
+    await cq.answer()
+
+@router.message(RouletteState.amount)
+async def roulette_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_BET:
+        await msg.answer(f"Минимум {MIN_BET}₽."); return
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+    await state.update_data(rou_amount=amount)
+    await state.set_state(RouletteState.color)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔴 Красный x1.5", callback_data="rou_color_red")],
+        [InlineKeyboardButton(text="⚫ Чёрный x1.5", callback_data="rou_color_black")],
+        [InlineKeyboardButton(text="🟢 Зелёный x2", callback_data="rou_color_green")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")],
+    ])
+    await msg.answer(f"🎰 Ставка: <b>{amount:.2f}₽</b>\n\nВыберите цвет:", reply_markup=kb)
+
+@router.callback_query(RouletteState.color, F.data.startswith("rou_color_"))
+async def roulette_color(cq: CallbackQuery, state: FSMContext):
+    color = cq.data[len("rou_color_"):]
+    data = await state.get_data(); amount = data.get("rou_amount")
+    if not amount:
+        await cq.answer("Сессия истекла", show_alert=True); return
+    await state.update_data(rou_color=color)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎯 Крутить", callback_data="rou_spin")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")],
+    ])
+    await safe_edit(cq,
+        f"🎰 Ставка: <b>{amount:.2f}₽</b>\n"
+        f"Цвет: {COLOR_EMOJI[color]} {COLOR_NAME[color]} (x{ROULETTE_MULTS[color]})\n\n"
+        f"Нажмите «Крутить»:", reply_markup=kb)
+    await cq.answer()
+
+def _pick_roulette_outcome() -> str:
+    choices = list(ROULETTE_WEIGHTS.keys())
+    weights = [float(ROULETTE_WEIGHTS[c]) for c in choices]
+    return random.choices(choices, weights=weights, k=1)[0]
+
+@router.callback_query(F.data == "rou_spin")
+async def roulette_spin(cq: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    amount = data.get("rou_amount"); color = data.get("rou_color")
+    if not amount or not color:
+        await cq.answer("Сессия истекла", show_alert=True); return
+    u = db_get_user(cq.from_user.id)
+    if u["balance"] < amount:
+        await cq.answer("Недостаточно средств", show_alert=True); return
+    db_change_balance(cq.from_user.id, -amount)
+    await state.clear()
+
+    outcome = _pick_roulette_outcome()
+    mult = ROULETTE_MULTS[outcome]
+
+    strip = ["⚫", "🔴", "⚫", "🔴", "🟢", "⚫", "🔴", "⚫", "🔴", "🟢"]
+    frames = [
+        (0, 0.14, "⚡ Барабан разогнался..."),
+        (1, 0.14, "⚡ Барабан разогнался..."),
+        (2, 0.16, "🌀 Вращение..."),
+        (3, 0.18, "🌀 Вращение..."),
+        (4, 0.22, "🌀 Вращение..."),
+        (5, 0.28, "⏳ Замедляем..."),
+        (6, 0.35, "⏳ Замедляем..."),
+        (7, 0.45, "🎯 Почти остановилось..."),
+    ]
+    for offset, delay, status in frames:
+        window = [strip[(offset + i) % len(strip)] for i in range(5)]
+        line = f"{window[0]}  {window[1]}  <b>[ {window[2]} ]</b>  {window[3]}  {window[4]}"
+        try:
+            await cq.message.edit_text(
+                f"🎰 <b>РУЛЕТКА</b>\n\n"
+                f"Ваш выбор: {COLOR_EMOJI[color]} {COLOR_NAME[color]} (×{ROULETTE_MULTS[color]})\n\n"
+                f"{line}\n"
+                f"         ▲\n\n"
+                f"<i>{status}</i>")
+        except: pass
+        await asyncio.sleep(delay)
+
+    prev_c = "🔴" if outcome != "red" else "⚫"
+    next_c = "⚫" if outcome != "black" else "🔴"
+    final_line = f"⚫  {prev_c}  <b>[ {COLOR_EMOJI[outcome]} ]</b>  {next_c}  🔴"
+    try:
+        await cq.message.edit_text(
+            f"🎰 <b>РУЛЕТКА</b>\n\n"
+            f"Ваш выбор: {COLOR_EMOJI[color]} {COLOR_NAME[color]} (×{ROULETTE_MULTS[color]})\n\n"
+            f"{final_line}\n"
+            f"         ▲\n\n"
+            f"<b>Выпало: {COLOR_EMOJI[outcome]} {COLOR_NAME[outcome]}!</b>")
+    except: pass
+    await asyncio.sleep(0.45)
+
+    if outcome == color:
+        payout = round(amount * mult, 2)
+        db_change_balance(cq.from_user.id, payout)
+        db_log_game(cq.from_user.id, "roulette", amount, payout, f"pick={color}, out={outcome}, x{mult}")
+        new_bal = db_get_user(cq.from_user.id)["balance"]
+        text = (f"🎉 <b>ПОБЕДА!</b>\n\n"
+                f"{final_line}\n"
+                f"         ▲\n\n"
+                f"Выпало: {COLOR_EMOJI[outcome]} <b>{COLOR_NAME[outcome]}</b>\n"
+                f"Ваш выбор: {COLOR_EMOJI[color]} {COLOR_NAME[color]}\n\n"
+                f"✅ Выигрыш: <b>+{payout:.2f}₽</b> (x{mult})\n"
+                f"💵 Баланс: <b>{new_bal:.2f}₽</b>")
+    else:
+        db_log_game(cq.from_user.id, "roulette", amount, 0.0, f"pick={color}, out={outcome}")
+        new_bal = db_get_user(cq.from_user.id)["balance"]
+        text = (f"😢 <b>Проигрыш</b>\n\n"
+                f"{final_line}\n"
+                f"         ▲\n\n"
+                f"Выпало: {COLOR_EMOJI[outcome]} <b>{COLOR_NAME[outcome]}</b>\n"
+                f"Ваш выбор: {COLOR_EMOJI[color]} {COLOR_NAME[color]}\n\n"
+                f"❌ Потеряно: <b>-{amount:.2f}₽</b>\n"
+                f"💵 Баланс: <b>{new_bal:.2f}₽</b>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔁 Ещё раз", callback_data="roulette_start")],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="back_menu")],
+    ])
+    try: await cq.message.edit_text(text, reply_markup=kb)
+    except: await cq.bot.send_message(cq.from_user.id, text, reply_markup=kb)
+    await cq.answer()
+
+# ---------- Rocket ----------
+def generate_crash_point():
+    r = random.random()
+    if r < 0.45: base = random.uniform(1.1, 1.5)
+    elif r < 0.75: base = random.uniform(1.5, 2.0)
+    elif r < 0.90: base = random.uniform(2.0, 2.5)
+    else: base = random.uniform(2.5, 3.0)
+    return round(max(1.1, min(ROCKET_MAX, base)), 1)
+
+def rocket_bar(mult, exploded=False, stopped=False):
+    total = 12
+    progress = int((mult - 1.0) / (ROCKET_MAX - 1.0) * total)
+    progress = max(0, min(total, progress))
+    if exploded:
+        head = "💥"
+        fill = "🟥" * progress
+    elif stopped:
+        head = "🛟"
+        fill = "🟦" * progress
+    else:
+        flame = "🔥" if mult >= 2.0 else "💨"
+        head = f"🚀{flame}"
+        fill = "🟩" * progress
+    empty = "⬛" * (total - progress)
+    if progress == 0:
+        return f"{head}{empty}"
+    return f"{fill[:-1] if len(fill) > 0 else ''}{head}{empty}"
+
+@router.callback_query(F.data == "rocket_start")
+async def rocket_start(cq: CallbackQuery, state: FSMContext):
+    await state.clear(); await state.set_state(RocketState.amount)
+    await safe_edit(cq,
+        f"🚀 <b>Ракетка</b>\n\nВведите сумму ставки (мин. {MIN_BET}₽):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")]]))
+    await cq.answer()
+
+@router.message(RocketState.amount)
+async def rocket_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_BET:
+        await msg.answer(f"Минимум {MIN_BET}₽."); return
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+    await state.update_data(rocket_bet=amount)
+    await state.set_state(None)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚀 В полёт!", callback_data="rocket_fly")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")],
+    ])
+    await msg.answer(f"🚀 Ставка: <b>{amount:.2f}₽</b>\n\nНажмите «В полёт» чтобы запустить ракету.", reply_markup=kb)
+
+@router.callback_query(F.data == "rocket_fly")
+async def rocket_fly(cq: CallbackQuery, state: FSMContext):
+    data = await state.get_data(); amount = data.get("rocket_bet")
+    if not amount:
+        await cq.answer("Сессия истекла", show_alert=True); return
+    if is_user_in_game(cq.from_user.id):
+        await cq.answer("У вас уже есть активная игра", show_alert=True); return
+    u = db_get_user(cq.from_user.id)
+    if u["balance"] < amount:
+        await cq.answer("Недостаточно средств", show_alert=True); return
+    await cq.answer("Полёт начался!")
+    db_change_balance(cq.from_user.id, -amount)
+    game = {"amount": amount, "mult": 1.0, "crash_point": generate_crash_point(),
+            "crashed": False, "stopped": False, "finished": False}
+    rocket_games[cq.from_user.id] = game
+    try:
+        message = await cq.message.edit_text(
+            f"🚀 <b>Взлёт!</b>\n\n{rocket_bar(1.0)}\n\n📈 <b>1.0×</b>  •  💰 <b>{amount:.2f}₽</b>\nСтавка: {amount:.2f}₽",
+            reply_markup=stop_kb())
+    except:
+        message = await cq.bot.send_message(cq.from_user.id,
+            f"🚀 <b>Взлёт!</b>\n\n{rocket_bar(1.0)}\n\n📈 <b>1.0×</b>  •  💰 <b>{amount:.2f}₽</b>\nСтавка: {amount:.2f}₽",
+            reply_markup=stop_kb())
+    await run_rocket_animation(cq.bot, cq.from_user.id, message, game)
+
+@router.callback_query(F.data == "rocket_stop")
+async def rocket_stop(cq: CallbackQuery):
+    game = rocket_games.get(cq.from_user.id)
+    if not game or game.get("finished"):
+        await cq.answer("Игра не активна", show_alert=True); return
+    game["stopped"] = True
+    await cq.answer(f"🛑 Стоп на {game['mult']:.1f}x!")
+
+async def run_rocket_animation(bot, user_id, message, game):
+    try:
+        while game["mult"] < ROCKET_MAX - 0.001:
+            await asyncio.sleep(ROCKET_TICK)
+            if game["finished"]: return
+            if game["stopped"]:
+                game["finished"] = True
+                payout = round(game["amount"] * game["mult"], 2)
+                db_change_balance(user_id, payout)
+                db_log_game(user_id, "rocket", game["amount"], payout, f"stop={game['mult']:.1f}x")
+                new_bal = db_get_user(user_id)["balance"]
+                try:
+                    await message.edit_text(
+                        f"✅ <b>УСПЕШНЫЙ СТОП!</b>\n\n{rocket_bar(game['mult'], stopped=True)}\n\n"
+                        f"🚀 Остановлено на <b>{game['mult']:.1f}×</b>\n\n"
+                        f"💰 Выигрыш: <b>+{payout:.2f}₽</b>\n"
+                        f"💵 Баланс: <b>{new_bal:.2f}₽</b>",
+                        reply_markup=rocket_end_kb())
+                except: pass
+                return
+            game["mult"] = round(game["mult"] + ROCKET_STEP, 1)
+            if game["mult"] >= game["crash_point"]:
+                game["finished"] = True
+                db_log_game(user_id, "rocket", game["amount"], 0.0, f"crash={game['mult']:.1f}x")
+                new_bal = db_get_user(user_id)["balance"]
+                try:
+                    await message.edit_text(
+                        f"💥🔥 <b>ВЗРЫВ!</b> 🔥💥\n\n{rocket_bar(game['mult'], exploded=True)}\n\n"
+                        f"Ракета взорвалась на <b>{game['mult']:.1f}×</b>\n\n"
+                        f"❌ Потеряно: <b>-{game['amount']:.2f}₽</b>\n"
+                        f"💵 Баланс: <b>{new_bal:.2f}₽</b>",
+                        reply_markup=rocket_end_kb())
+                except: pass
+                return
+            potential = round(game["amount"] * game["mult"], 2)
+            altitude = "🌌 Космос" if game["mult"] >= 2.2 else ("☁️ Стратосфера" if game["mult"] >= 1.5 else "🛫 Набор высоты")
+            try:
+                await message.edit_text(
+                    f"🚀 <b>{altitude}...</b>\n\n{rocket_bar(game['mult'])}\n\n"
+                    f"📈 Коэффициент: <b>{game['mult']:.1f}×</b>\n"
+                    f"💰 Забрать сейчас: <b>{potential:.2f}₽</b>",
+                    reply_markup=stop_kb())
+            except: pass
+        game["finished"] = True
+        payout = round(game["amount"] * ROCKET_MAX, 2)
+        db_change_balance(user_id, payout)
+        db_log_game(user_id, "rocket", game["amount"], payout, f"max={ROCKET_MAX}x")
+        new_bal = db_get_user(user_id)["balance"]
+        try:
+            await message.edit_text(
+                f"🎉🌟 <b>МАКСИМУМ!</b> 🌟🎉\n\n{rocket_bar(ROCKET_MAX, stopped=True)}\n\n"
+                f"Ракета достигла <b>{ROCKET_MAX}×</b>!\n\n"
+                f"💰 Выигрыш: <b>+{payout:.2f}₽</b>\n"
+                f"💵 Баланс: <b>{new_bal:.2f}₽</b>",
+                reply_markup=rocket_end_kb())
+        except: pass
+    finally:
+        rocket_games.pop(user_id, None)
+
+# ---------- Upgrader ----------
+def upgrader_chance(bet, target):
+    return round((bet / target) * (1 - UPGRADER_EDGE) * 100, 1)
+
+@router.callback_query(F.data == "upgrader_start")
+async def upgrader_start(cq: CallbackQuery, state: FSMContext):
+    await state.clear(); await state.set_state(UpgraderState.amount)
+    await safe_edit(cq,
+        f"⬆️ <b>Upgrader</b>\n\nШаг 1. Введите сумму ставки (мин. {MIN_BET}₽):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")]]))
+    await cq.answer()
+
+@router.message(UpgraderState.amount)
+async def upgrader_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_BET:
+        await msg.answer(f"Минимум {MIN_BET}₽."); return
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+    await state.update_data(upg_bet=amount)
+    await state.set_state(UpgraderState.target)
+    await msg.answer(f"Шаг 2. Введите желаемую сумму выигрыша (от {int(amount*1.06)+1} до {UPGRADER_MAX_WIN}₽):")
+
+@router.message(UpgraderState.target)
+async def upgrader_target(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: target = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    data = await state.get_data(); bet = data.get("upg_bet")
+    if not bet:
+        await msg.answer("Сессия истекла."); await state.clear(); return
+    if target <= bet:
+        await msg.answer(f"Сумма выигрыша должна быть больше ставки ({bet:.0f}₽)."); return
+    if target > UPGRADER_MAX_WIN:
+        await msg.answer(f"Максимум {UPGRADER_MAX_WIN}₽."); return
+    await state.update_data(upg_target=target)
+    await state.set_state(None)
+    chance = upgrader_chance(bet, target)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="▶️ Старт", callback_data="upg_run")],
+        [InlineKeyboardButton(text="✏️ Изменить ставку", callback_data="upg_change_bet")],
+        [InlineKeyboardButton(text="✏️ Изменить цель", callback_data="upg_change_target")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")],
+    ])
+    await msg.answer(
+        f"⬆️ <b>Готово к запуску</b>\n\n"
+        f"Ставка: <b>{bet:.2f}₽</b>\n"
+        f"Цель: <b>{target:.2f}₽</b>\n"
+        f"Шанс: <b>{chance}%</b>\n\n"
+        f"Если выиграете — получите {target:.2f}₽, если проиграете — потеряете {bet:.2f}₽.",
+        reply_markup=kb)
+
+@router.callback_query(F.data == "upg_change_bet")
+async def upg_change_bet(cq: CallbackQuery, state: FSMContext):
+    await state.set_state(UpgraderState.amount)
+    await safe_edit(cq, f"Введите новую сумму ставки (мин. {MIN_BET}₽):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")]]))
+    await cq.answer()
+
+@router.callback_query(F.data == "upg_change_target")
+async def upg_change_target(cq: CallbackQuery, state: FSMContext):
+    data = await state.get_data(); bet = data.get("upg_bet")
+    if not bet:
+        await cq.answer("Сессия истекла", show_alert=True); return
+    await state.set_state(UpgraderState.target)
+    await safe_edit(cq, f"Введите новую цель (от {int(bet*1.06)+1} до {UPGRADER_MAX_WIN}₽):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_single")]]))
+    await cq.answer()
+
+@router.callback_query(F.data == "upg_run")
+async def upg_run(cq: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    bet = data.get("upg_bet"); target = data.get("upg_target")
+    if not bet or not target:
+        await cq.answer("Сессия истекла", show_alert=True); return
+    u = db_get_user(cq.from_user.id)
+    if u["balance"] < bet:
+        await cq.answer("Недостаточно средств", show_alert=True); return
+    await cq.answer("Крутим...")
+    await state.clear()
+    db_change_balance(cq.from_user.id, -bet)
+    chance = upgrader_chance(bet, target)
+    await run_upgrader_animation(cq.bot, cq.from_user.id, cq.message, bet, target, chance)
+
+async def run_upgrader_animation(bot, user_id, message, bet, target, chance_pct):
+    win = random.random() * 100 < chance_pct
+    filled = max(1, min(9, round(chance_pct / 100 * 10)))
+    stages = [
+        ("⚡", "Запуск апгрейда...", 2, 0.25),
+        ("🔄", "Поднимаем множитель...", 5, 0.28),
+        ("💫", "Энергия на пике...", 8, 0.32),
+        ("✨", "Финальный скачок...", filled, 0.42),
+    ]
+    for emoji, label, pos, delay in stages:
+        bar = "🟩" * pos + "⬜" * (10 - pos)
+        cur_val = round(bet + (target - bet) * (pos / 10), 2)
+        try:
+            await message.edit_text(
+                f"{emoji} <b>{label}</b>\n\n"
+                f"[{bar}]\n"
+                f"📈 Прогресс: <b>{cur_val:.2f}₽</b> / {target:.2f}₽\n"
+                f"🎲 Шанс: <b>{chance_pct}%</b>")
+        except: pass
+        await asyncio.sleep(delay)
+
+    if win:
+        db_change_balance(user_id, target)
+        db_log_game(user_id, "upgrader", bet, target, f"target={target:.2f}, chance={chance_pct}%")
+        new_bal = db_get_user(user_id)["balance"]
+        final_bar = "🟩" * 10
+        text = (f"🎉✨ <b>АПГРЕЙД УСПЕШЕН!</b> ✨🎉\n\n"
+                f"[{final_bar}]\n\n"
+                f"Ставка: {bet:.2f}₽ → Цель: {target:.2f}₽\n"
+                f"💰 Выигрыш: <b>+{target:.2f}₽</b>\n"
+                f"💵 Баланс: <b>{new_bal:.2f}₽</b>")
+    else:
+        db_log_game(user_id, "upgrader", bet, 0.0, f"target={target:.2f}, chance={chance_pct}%")
+        new_bal = db_get_user(user_id)["balance"]
+        fail_bar = "🟥" * filled + "⬛" * (10 - filled)
+        text = (f"💥 <b>Апгрейд сорвался</b>\n\n"
+                f"[{fail_bar}]\n\n"
+                f"❌ Потеряно: <b>-{bet:.2f}₽</b>\n"
+                f"💵 Баланс: <b>{new_bal:.2f}₽</b>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔁 Ещё раз", callback_data="upgrader_start")],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="back_menu")],
+    ])
+    try: await message.edit_text(text, reply_markup=kb)
+    except: await bot.send_message(user_id, text, reply_markup=kb)
+
+# ==================== MARKET & ANON CHAT ====================
+@router.callback_query(F.data == "menu_market")
+async def menu_market(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    user_shop = db_shop_by_owner(cq.from_user.id)
+    all_shops = db_shop_list()
+    rows = []
+    for s in all_shops:
+        rows.append([InlineKeyboardButton(text=f"🏪 {s['name']}", callback_data=f"mkt_view_{s['id']}")])
+    if user_shop:
+        rows.append([InlineKeyboardButton(text="🛒 Мой магазин", callback_data="mkt_my")])
+    else:
+        rows.append([InlineKeyboardButton(text="➕ Создать магазин", callback_data="mkt_create")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")])
+    text = "🏪 <b>Маркет</b>\n\n"
+    if not all_shops:
+        text += "<i>Магазинов пока нет. Создайте первый!</i>"
+    else:
+        text += f"Всего магазинов: <b>{len(all_shops)}</b>\n\nВыберите магазин или создайте свой:"
+    await safe_edit(cq, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cq.answer()
+
+@router.callback_query(F.data == "mkt_create")
+async def mkt_create(cq: CallbackQuery, state: FSMContext):
+    if db_shop_by_owner(cq.from_user.id):
+        await cq.answer("У вас уже есть магазин", show_alert=True); return
+    await state.clear(); await state.set_state(MarketCreate.name_desc)
+    await safe_edit(cq,
+        "➕ <b>Создание магазина</b>\n\n"
+        "Шаг 1. Придумайте <b>название</b> и <b>описание</b>.\n"
+        "Отправьте одним сообщением через запятую:\n\n"
+        "<code>Название, Описание магазина</code>\n\n"
+        "<i>Пример: Моя лавка, Лучшие товары по низким ценам</i>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="menu_market")]]))
+    await cq.answer()
+
+@router.message(MarketCreate.name_desc)
+async def mkt_create_name_desc(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите текст или /cancel."); return
+    text = msg.text.strip()
+    if "," not in text:
+        await msg.answer("Формат: <code>Название, Описание</code>"); return
+    name, description = text.split(",", 1)
+    name = name.strip(); description = description.strip()
+    if len(name) < 2 or len(name) > 40:
+        await msg.answer("Название должно быть от 2 до 40 символов."); return
+    if not description:
+        await msg.answer("Добавьте описание."); return
+    await state.update_data(shop_name=name, shop_desc=description)
+    await state.set_state(MarketCreate.prices)
+    await msg.answer(
+        "Шаг 2. Придумайте <b>прайс-лист</b>.\n\n"
+        "Формат: <b>Имя товара - цена</b>, каждая новая строка — товар:\n\n"
+        "<code>Яблоко - 50\nГруша - 60\nАпельсин - 75</code>")
+
+@router.message(MarketCreate.prices)
+async def mkt_create_prices(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите список или /cancel."); return
+    data = await state.get_data()
+    name = data.get("shop_name"); desc = data.get("shop_desc")
+    if not name:
+        await msg.answer("Сессия истекла. Начните заново /menu_market"); await state.clear(); return
+    products = parse_products(msg.text)
+    if not products:
+        await msg.answer("Не удалось разобрать товары. Формат: <code>Товар - цена</code>, каждый товар с новой строки.")
+        return
+    sid = db_shop_create(msg.from_user.id, name, desc)
+    if not sid:
+        await msg.answer("Ошибка: у вас уже есть магазин."); await state.clear(); return
+    for pname, price in products:
+        db_shop_product_add(sid, pname, price)
+    await state.clear()
+    await msg.answer(f"✅ Магазин «<b>{name}</b>» создан с {len(products)} товарами!")
+    await show_main_menu(msg.bot, msg.from_user.id, text="Главное меню:")
+
+def parse_products(text):
+    products = []
+    for line in text.strip().split("\n"):
+        line = line.strip()
+        if not line: continue
+        sep = None
+        for s in [" - ", " — ", " – ", "-", "—", "–"]:
+            if s in line:
+                sep = s; break
+        if not sep: continue
+        parts = line.rsplit(sep, 1)
+        if len(parts) != 2: continue
+        pname = parts[0].strip()
+        try: price = float(parts[1].strip().replace(",", "."))
+        except: continue
+        if not pname or price <= 0: continue
+        products.append((pname, price))
+    return products
+
+@router.callback_query(F.data == "mkt_my")
+async def mkt_my(cq: CallbackQuery):
+    shop = db_shop_by_owner(cq.from_user.id)
+    if not shop:
+        await cq.answer("У вас нет магазина", show_alert=True); return
+    await show_shop_view(cq, shop["id"], is_own=True)
+
+@router.callback_query(F.data.startswith("mkt_view_"))
+async def mkt_view(cq: CallbackQuery):
+    sid = int(cq.data.split("_")[2])
+    shop = db_shop_get(sid)
+    if not shop:
+        await cq.answer("Магазин не найден", show_alert=True); return
+    is_own = shop["owner_id"] == cq.from_user.id
+    await show_shop_view(cq, sid, is_own=is_own)
+
+async def show_shop_view(cq: CallbackQuery, sid, is_own=False):
+    shop = db_shop_get(sid)
+    if not shop:
+        await cq.answer("Магазин не найден", show_alert=True); return
+    products = db_shop_products(sid)
+    text = f"🏪 <b>{shop['name']}</b>\n\n<i>{shop['description']}</i>\n\n<b>Товары:</b>\n"
+    if not products:
+        text += "<i>Ассортимент пока пуст</i>"
+    rows = []
+    for p in products:
+        text += f"• {p['name']} — <b>{p['price']:.2f}₽</b>\n"
+        if not is_own:
+            rows.append([InlineKeyboardButton(
+                text=f"{p['name']} — {p['price']:.2f}₽",
+                callback_data=f"mkt_prod_{sid}_{p['id']}")])
+    if is_own:
+        rows.append([InlineKeyboardButton(text="✏️ Изменить", callback_data=f"mkt_edit_{sid}")])
+        rows.append([InlineKeyboardButton(text="🗑 Удалить магазин", callback_data=f"mkt_del_{sid}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_market")])
+    await safe_edit(cq, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("mkt_prod_"))
+async def mkt_prod(cq: CallbackQuery, state: FSMContext):
+    parts = cq.data.split("_")
+    sid = int(parts[2]); pid = int(parts[3])
+    shop = db_shop_get(sid)
+    if not shop:
+        await cq.answer("Магазин не найден", show_alert=True); return
+    if shop["owner_id"] == cq.from_user.id:
+        await cq.answer("Нельзя покупать у самого себя", show_alert=True); return
+    prod = db_shop_product(pid)
+    if not prod:
+        await cq.answer("Товар не найден", show_alert=True); return
+    await state.clear()
+    await state.update_data(ord_shop_id=sid, ord_prod_id=pid)
+    await state.set_state(MarketOrder.quantity)
+    await safe_edit(cq,
+        f"🛒 <b>{prod['name']}</b>\n"
+        f"Магазин: <b>{shop['name']}</b>\n"
+        f"Цена: {prod['price']:.2f}₽\n\n"
+        f"Введите количество (от 1 до 10):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="menu_market")]]))
+    await cq.answer()
+
+@router.message(MarketOrder.quantity)
+async def mkt_quantity(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите число или /cancel."); return
+    try: qty = int(msg.text.strip())
+    except: await msg.answer("Введите целое число от 1 до 10."); return
+    if qty < 1 or qty > 10:
+        await msg.answer("Количество от 1 до 10."); return
+    data = await state.get_data()
+    pid = data.get("ord_prod_id")
+    prod = db_shop_product(pid)
+    if not prod:
+        await msg.answer("Товар не найден."); await state.clear(); return
+    total = round(prod["price"] * qty, 2)
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < total:
+        await msg.answer(f"❌ Недостаточно средств. Нужно {total:.2f}₽, у вас {u['balance']:.2f}₽")
+        await state.clear(); return
+    await state.update_data(ord_qty=qty, ord_total=total, ord_prod_name=prod["name"])
+    await state.set_state(MarketOrder.confirm)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить заказ", callback_data="mkt_confirm_order")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="menu_market")],
+    ])
+    await msg.answer(
+        f"🛒 <b>Подтверждение заказа</b>\n\n"
+        f"Товар: <b>{prod['name']}</b>\n"
+        f"Количество: <b>{qty}</b>\n"
+        f"Сумма: <b>{total:.2f}₽</b>\n\n"
+        f"🔒 Деньги будут списаны с баланса и помещены на безопасный счёт (эскроу). "
+        f"Продавец получит их только после вашего подтверждения получения товара.",
+        reply_markup=kb)
+
+@router.callback_query(MarketOrder.confirm, F.data == "mkt_confirm_order")
+async def mkt_confirm_order(cq: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    sid = data.get("ord_shop_id"); pid = data.get("ord_prod_id")
+    qty = data.get("ord_qty"); total = data.get("ord_total")
+    prod_name = data.get("ord_prod_name")
+    if not all([sid, pid, qty, total, prod_name]):
+        await cq.answer("Сессия истекла", show_alert=True); return
+    shop = db_shop_get(sid)
+    if not shop:
+        await cq.answer("Магазин пропал", show_alert=True); return
+    u = db_get_user(cq.from_user.id)
+    if u["balance"] < total:
+        await cq.answer("Недостаточно средств", show_alert=True); return
+    await state.clear()
+    db_change_balance(cq.from_user.id, -total)
+    oid = db_order_create(sid, cq.from_user.id, pid, prod_name, qty, total)
+
+    seller_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Анонимный чат с покупателем", callback_data=f"anon_chat_{oid}")],
+        [InlineKeyboardButton(text="📞 Контакты покупателя", callback_data=f"ord_contact_{oid}")],
+        [InlineKeyboardButton(text="✅ Заказ выполнен", callback_data=f"ord_done_{oid}")],
+    ])
+    try:
+        await cq.bot.send_message(shop["owner_id"],
+            f"📬 <b>У вас новый заказ #{oid}!</b>\n\n"
+            f"Товар: {prod_name}\n"
+            f"Количество: {qty}\n"
+            f"Сумма: <b>{total:.2f}₽</b>\n"
+            f"Покупатель: <b>Анонимный покупатель</b>\n\n"
+            f"<i>Деньги в защищённом счёте. Вы можете написать покупателю анонимно или отметить заказ выполненным.</i>",
+            reply_markup=seller_kb)
+    except: pass
+
+    buyer_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Анонимный чат с продавцом", callback_data=f"anon_chat_{oid}")],
+        [InlineKeyboardButton(text="⬅️ В маркет", callback_data="menu_market")],
+    ])
+    await safe_edit(cq,
+        f"✅ <b>Заказ #{oid} оформлен!</b>\n\n"
+        f"Товар: {prod_name}\nКоличество: {qty}\nСумма: <b>{total:.2f}₽</b>\n\n"
+        f"Продавец получил уведомление. Для связи с продавцом используйте кнопку анонимного чата (прямые контакты продавца скрыты в целях безопасности).",
+        reply_markup=buyer_kb)
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("anon_chat_"))
+async def anon_chat_start(cq: CallbackQuery, state: FSMContext):
+    oid = int(cq.data.split("_")[2])
+    order = db_order_get(oid)
+    if not order:
+        await cq.answer("Заказ не найден", show_alert=True); return
+    shop = db_shop_get(order["shop_id"])
+    if not shop:
+        await cq.answer("Магазин не найден", show_alert=True); return
+    uid = cq.from_user.id
+    if uid not in (order["buyer_id"], shop["owner_id"]):
+        await cq.answer("Нет доступа к этому заказу", show_alert=True); return
+
+    peer_role = "продавцу" if uid == order["buyer_id"] else "покупателю"
+    await state.clear()
+    await state.update_data(anon_oid=oid)
+    await state.set_state(AnonChatState.message)
+    await cq.message.answer(
+        f"💬 <b>Анонимный чат по заказу #{oid}</b>\n\n"
+        f"Отправьте сообщение, которое бот анонимно передаст {peer_role}.\n"
+        f"Ваши личные данные не раскрываются. Для выхода напишите /cancel."
+    )
+    await cq.answer()
+
+@router.message(AnonChatState.message)
+async def anon_chat_send(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Отправьте текстовое сообщение или /cancel для выхода из чата."); return
+    data = await state.get_data()
+    oid = data.get("anon_oid")
+    order = db_order_get(oid) if oid else None
+    if not order:
+        await state.clear()
+        await msg.answer("Заказ не найден."); return
+    shop = db_shop_get(order["shop_id"])
+    if not shop:
+        await state.clear()
+        await msg.answer("Магазин не найден."); return
+
+    uid = msg.from_user.id
+    if uid == order["buyer_id"]:
+        target_id = shop["owner_id"]
+        sender_label = f"Покупатель (заказ #{oid})"
+    elif uid == shop["owner_id"]:
+        target_id = order["buyer_id"]
+        sender_label = f"Продавец магазина «{shop['name']}» (заказ #{oid})"
+    else:
+        await state.clear()
+        await msg.answer("Нет доступа к этому чату."); return
+
+    reply_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Ответить анонимно", callback_data=f"anon_chat_{oid}")]
+    ])
+    try:
+        await msg.bot.send_message(
+            target_id,
+            f"💬 <b>Анонимное сообщение — {sender_label}:</b>\n\n{msg.text}",
+            reply_markup=reply_kb
+        )
+        await msg.answer("✅ Анонимное сообщение отправлено! Можете отправить следующее или /cancel.")
+    except Exception:
+        await msg.answer("❌ Не удалось доставить сообщение собеседнику.")
+
+@router.callback_query(F.data.startswith("ord_contact_"))
+async def ord_contact(cq: CallbackQuery):
+    oid = int(cq.data.split("_")[2])
+    order = db_order_get(oid)
+    if not order: await cq.answer("Заказ не найден", show_alert=True); return
+    shop = db_shop_get(order["shop_id"])
+    if not shop or shop["owner_id"] != cq.from_user.id:
+        await cq.answer("Не ваш заказ", show_alert=True); return
+    buyer = db_get_user(order["buyer_id"])
+    if not buyer:
+        await cq.answer("Покупатель не найден", show_alert=True); return
+    uname = buyer["username"] or "пользователь"
+    await cq.message.answer(f"📞 Покупатель: @{uname}\nТелефон: {buyer['phone']}")
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("ord_done_"))
+async def ord_done(cq: CallbackQuery):
+    oid = int(cq.data.split("_")[2])
+    order = db_order_get(oid)
+    if not order: await cq.answer("Заказ не найден", show_alert=True); return
+    shop = db_shop_get(order["shop_id"])
+    if not shop or shop["owner_id"] != cq.from_user.id:
+        await cq.answer("Не ваш заказ", show_alert=True); return
+    if order["status"] != "pending":
+        await cq.answer("Уже обработано", show_alert=True); return
+    db_order_update_status(oid, "completed")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить получение", callback_data=f"ord_confirm_{oid}")],
+        [InlineKeyboardButton(text="💬 Анонимный чат с продавцом", callback_data=f"anon_chat_{oid}")],
+    ])
+    try:
+        await cq.bot.send_message(order["buyer_id"],
+            f"📦 <b>Заказ #{oid} выполнен!</b>\n\n"
+            f"Товар: {order['product_name']}\nКоличество: {order['quantity']}\n"
+            f"Сумма: <b>{order['total']:.2f}₽</b>\n\n"
+            f"Подтвердите получение, чтобы продавец получил деньги.",
+            reply_markup=kb)
+    except: pass
+    await cq.message.edit_text((cq.message.text or "") + "\n\n✅ Заказ выполнен. Ожидаем подтверждения покупателя.")
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("ord_confirm_"))
+async def ord_confirm(cq: CallbackQuery):
+    oid = int(cq.data.split("_")[2])
+    order = db_order_get(oid)
+    if not order: await cq.answer("Заказ не найден", show_alert=True); return
+    if order["buyer_id"] != cq.from_user.id:
+        await cq.answer("Не ваш заказ", show_alert=True); return
+    if order["status"] != "completed":
+        await cq.answer("Заказ не готов к подтверждению", show_alert=True); return
+    db_order_update_status(oid, "confirmed")
+    shop = db_shop_get(order["shop_id"])
+    if shop:
+        db_change_balance(shop["owner_id"], order["total"])
+        try:
+            await cq.bot.send_message(shop["owner_id"],
+                f"💰 Покупатель подтвердил получение!\nЗаказ #{oid}: +{order['total']:.2f}₽ на баланс")
+        except: pass
+    await cq.message.edit_text(f"✅ Спасибо! Заказ #{oid} подтверждён.")
+    await cq.answer("Получение подтверждено")
+
+@router.callback_query(F.data.startswith("mkt_edit_nd_"))
+async def mkt_edit_nd(cq: CallbackQuery, state: FSMContext):
+    sid = int(cq.data.split("_")[3])
+    shop = db_shop_get(sid)
+    if not shop or shop["owner_id"] != cq.from_user.id:
+        await cq.answer("Не ваш магазин", show_alert=True); return
+    await state.update_data(edit_sid=sid)
+    await state.set_state(MarketEdit.name_desc)
+    await safe_edit(cq,
+        f"✏️ Отправьте новое название и описание через запятую:\n"
+        f"<code>Название, Описание</code>\n\n"
+        f"Текущее: <b>{shop['name']}</b>\n{shop['description']}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="menu_market")]]))
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("mkt_edit_p_"))
+async def mkt_edit_p(cq: CallbackQuery, state: FSMContext):
+    sid = int(cq.data.split("_")[3])
+    shop = db_shop_get(sid)
+    if not shop or shop["owner_id"] != cq.from_user.id:
+        await cq.answer("Не ваш магазин", show_alert=True); return
+    await state.update_data(edit_sid=sid)
+    await state.set_state(MarketEdit.prices)
+    current = db_shop_products(sid)
+    cur_text = "\n".join([f"{p['name']} - {p['price']:.2f}" for p in current]) or "(пусто)"
+    await safe_edit(cq,
+        f"💰 Отправьте новый прайс-лист (каждый товар с новой строки):\n\n"
+        f"<code>Товар - цена</code>\n\n"
+        f"<b>Текущий прайс:</b>\n<code>{cur_text}</code>\n\n"
+        f"⚠️ Текущий прайс будет полностью заменён.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="menu_market")]]))
+    await cq.answer()
+
+@router.message(MarketEdit.name_desc)
+async def mkt_edit_nd_msg(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите текст или /cancel."); return
+    text = msg.text.strip()
+    if "," not in text:
+        await msg.answer("Формат: <code>Название, Описание</code>"); return
+    name, description = text.split(",", 1)
+    name = name.strip(); description = description.strip()
+    if len(name) < 2 or len(name) > 40:
+        await msg.answer("Название 2-40 символов."); return
+    data = await state.get_data(); sid = data.get("edit_sid")
+    if not sid:
+        await msg.answer("Сессия истекла."); await state.clear(); return
+    db_shop_update(sid, name, description)
+    await state.clear()
+    await msg.answer("✅ Название и описание обновлены!")
+    await show_main_menu(msg.bot, msg.from_user.id, text="Главное меню:")
+
+@router.message(MarketEdit.prices)
+async def mkt_edit_p_msg(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите список или /cancel."); return
+    data = await state.get_data(); sid = data.get("edit_sid")
+    if not sid:
+        await msg.answer("Сессия истекла."); await state.clear(); return
+    products = parse_products(msg.text)
+    if not products:
+        await msg.answer("Не удалось разобрать. Формат: <code>Товар - цена</code>"); return
+    db_shop_products_clear(sid)
+    for pname, price in products:
+        db_shop_product_add(sid, pname, price)
+    await state.clear()
+    await msg.answer(f"✅ Прайс обновлён ({len(products)} товаров)")
+    await show_main_menu(msg.bot, msg.from_user.id, text="Главное меню:")
+
+@router.callback_query(F.data.startswith("mkt_edit_"))
+async def mkt_edit(cq: CallbackQuery, state: FSMContext):
+    sid = int(cq.data.split("_")[2])
+    shop = db_shop_get(sid)
+    if not shop or shop["owner_id"] != cq.from_user.id:
+        await cq.answer("Не ваш магазин", show_alert=True); return
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Название и описание", callback_data=f"mkt_edit_nd_{sid}")],
+        [InlineKeyboardButton(text="💰 Прайс-лист", callback_data=f"mkt_edit_p_{sid}")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"mkt_view_{sid}")],
+    ])
+    await safe_edit(cq, f"✏️ <b>Редактирование: {shop['name']}</b>\n\nЧто изменить?",
+                    reply_markup=kb)
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("mkt_del_ok_"))
+async def mkt_del_ok(cq: CallbackQuery):
+    sid = int(cq.data.split("_")[3])
+    shop = db_shop_get(sid)
+    if not shop or shop["owner_id"] != cq.from_user.id:
+        await cq.answer("Не ваш магазин", show_alert=True); return
+    db_shop_delete(sid)
+    await cq.message.edit_text("✅ Магазин удалён.")
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("mkt_del_"))
+async def mkt_del(cq: CallbackQuery):
+    sid = int(cq.data.split("_")[2])
+    shop = db_shop_get(sid)
+    if not shop or shop["owner_id"] != cq.from_user.id:
+        await cq.answer("Не ваш магазин", show_alert=True); return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"mkt_del_ok_{sid}")],
+        [InlineKeyboardButton(text="⬅️ Отмена", callback_data=f"mkt_view_{sid}")],
+    ])
+    await safe_edit(cq, f"⚠️ Удалить магазин <b>{shop['name']}</b>?\n\nДействие необратимо.",
+                    reply_markup=kb)
+    await cq.answer()
+
+# ==================== HELPER PANEL ====================
+def helper_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 Балансы пользователей", callback_data="staff_users")],
+        [InlineKeyboardButton(text="🎮 История игр", callback_data="staff_game_logs")],
+        [InlineKeyboardButton(text="🎯 События (созд./заверш./отмена)", callback_data="staff_events_menu")],
+        [InlineKeyboardButton(text="📢 Опубликовать объявление", callback_data="staff_broadcast")],
+        [InlineKeyboardButton(text="🚫 ЧС на регистрацию", callback_data="staff_reg_bl")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")],
+    ])
+
+@router.callback_query(F.data == "menu_helper")
+async def menu_helper(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not is_helper(cq.from_user.id):
+        await cq.answer("⛔ Нет прав помощника", show_alert=True); return
+    await safe_edit(cq, "🤝 <b>Панель помощника</b>\n\nВыберите действие:", reply_markup=helper_menu_kb())
+    await cq.answer()
+
+# ==================== ADMIN MENU ====================
+def admin_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 Балансы пользователей", callback_data="staff_users")],
+        [InlineKeyboardButton(text="💳 Изменить баланс игрока", callback_data="adm_bal_start")],
+        [InlineKeyboardButton(text="🔨 Бан / Разбан игрока", callback_data="adm_ban_start")],
+        [InlineKeyboardButton(text="🤝 Назначить / снять помощника", callback_data="adm_helper_start")],
+        [InlineKeyboardButton(text="🚫 ЧС на регистрацию", callback_data="staff_reg_bl")],
+        [InlineKeyboardButton(text="🎮 История игр и расходов", callback_data="staff_game_logs")],
+        [InlineKeyboardButton(text="📊 Все транзакции", callback_data="adm_tx")],
+        [InlineKeyboardButton(text="📢 Опубликовать объявление", callback_data="staff_broadcast")],
+        [InlineKeyboardButton(text="🎟 Промокоды", callback_data="adm_promo")],
+        [InlineKeyboardButton(text="🎯 События (созд./заверш./отмена)", callback_data="staff_events_menu")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_menu")],
+    ])
+
+@router.callback_query(F.data == "menu_admin")
+async def menu_admin(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔ Нет прав", show_alert=True); return
+    await safe_edit(cq, "🛠 <b>Админ меню</b>\n\nВыберите действие:", reply_markup=admin_menu_kb())
+    await cq.answer()
+
+# --- Helper management (Admin only) ---
+@router.callback_query(F.data == "adm_helper_start")
+async def adm_helper_start(cq: CallbackQuery, state: FSMContext):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    await state.clear()
+    await state.set_state(AdminHelperManage.user_query)
+    await safe_edit(cq,
+        "🤝 <b>Назначение / снятие помощника</b>\n\n"
+        "Введите <b>@username</b> или <b>ID</b> пользователя:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="menu_admin")]]))
+    await cq.answer()
+
+@router.message(AdminHelperManage.user_query)
+async def adm_helper_user(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите @username, ID или /cancel."); return
+    u = db_find_user(msg.text)
+    if not u:
+        await msg.answer("❌ Пользователь не найден. Попробуйте ещё раз или /cancel:"); return
+    if is_admin(u["user_id"]):
+        await msg.answer("❌ Администратор уже имеет полные права."); return
+    await state.clear()
+    uname = f"@{u['username']}" if u["username"] else "пользователь"
+    cur_h = bool(u["is_helper"])
+    btn = (
+        InlineKeyboardButton(text="❌ Снять помощника", callback_data=f"adm_helper_off_{u['user_id']}")
+        if cur_h else
+        InlineKeyboardButton(text="✅ Назначить помощником", callback_data=f"adm_helper_on_{u['user_id']}")
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [btn],
+        [InlineKeyboardButton(text="⬅️ В админ меню", callback_data="menu_admin")],
+    ])
+    await msg.answer(
+        f"👤 Пользователь: <b>{uname}</b>\n"
+        f"Текущий статус помощника: <b>{'Да' if cur_h else 'Нет'}</b>",
+        reply_markup=kb)
+
+@router.callback_query(F.data.startswith("adm_helper_on_"))
+async def adm_helper_on(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    uid = int(cq.data.split("_")[3])
+    db_set_helper(uid, 1)
+    try:
+        await cq.bot.send_message(uid, "🤝 Вам выдана привилегия <b>Помощник</b>! Нажмите /start, чтобы открыть панель помощника.")
+    except Exception:
+        pass
+    await safe_edit(cq, "✅ Пользователю выдана привилегия <b>Помощник</b>.", reply_markup=admin_menu_kb())
+    await cq.answer("Выдано")
+
+@router.callback_query(F.data.startswith("adm_helper_off_"))
+async def adm_helper_off(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    uid = int(cq.data.split("_")[3])
+    db_set_helper(uid, 0)
+    try:
+        await cq.bot.send_message(uid, "ℹ️ Привилегия <b>Помощник</b> снята.")
+    except Exception:
+        pass
+    await safe_edit(cq, "✅ У пользователя снята привилегия <b>Помощник</b>.", reply_markup=admin_menu_kb())
+    await cq.answer("Снято")
+
+# --- Registration Blacklist (Admin + Helper) ---
+@router.callback_query(F.data == "staff_reg_bl")
+async def staff_reg_bl_view(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    bl_rows = db_reg_bl_list()
+    text = f"🚫 <b>Чёрный список на регистрацию</b> (записей: {len(bl_rows)})\n\n"
+    if not bl_rows:
+        text += "<i>Чёрный список пуст.</i>"
+    else:
+        for r in bl_rows[:30]:
+            uname = f"@{r['username']}" if r["username"] else "без юза"
+            text += f"• {uname}\n"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить / Удалить пользователя", callback_data="staff_reg_bl_edit")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_helper" if is_helper(cq.from_user.id) else "menu_admin")],
+    ])
+    await safe_edit(cq, text, reply_markup=kb)
+    await cq.answer()
+
+@router.callback_query(F.data == "staff_reg_bl_edit")
+async def staff_reg_bl_edit(cq: CallbackQuery, state: FSMContext):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    await state.set_state(StaffRegBlacklist.user_query)
+    await safe_edit(cq,
+        "🚫 <b>Управление ЧС на регистрацию</b>\n\n"
+        "Введите <b>@username</b> или <b>ID</b> пользователя:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="staff_reg_bl")]]))
+    await cq.answer()
+
+@router.message(StaffRegBlacklist.user_query)
+async def staff_reg_bl_query_msg(msg: Message, state: FSMContext):
+    if not can_manage_events_or_announce(msg.from_user.id):
+        return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите @username, ID или /cancel."); return
+    raw = msg.text.strip()
+    target_uid = None
+    target_uname = None
+
+    u = db_find_user(raw)
+    if u:
+        target_uid = int(u["user_id"])
+        target_uname = u["username"]
+    elif raw.lstrip("-").isdigit():
+        target_uid = int(raw)
+        bl_existing = db_reg_bl_get(target_uid)
+        target_uname = bl_existing["username"] if bl_existing else None
+    else:
+        uname_clean = raw.lstrip("@").strip()
+        c = db_conn()
+        bl_row = c.execute("SELECT * FROM reg_blacklist WHERE LOWER(username)=LOWER(?)", (uname_clean,)).fetchone()
+        c.close()
+        if bl_row:
+            target_uid = int(bl_row["user_id"])
+            target_uname = bl_row["username"]
+        else:
+            await msg.answer("❌ Пользователь с таким юзом не найден в базе. Укажите числовой ID или @username зарегистрированного/известного пользователя."); return
+
+    if is_admin(target_uid):
+        await msg.answer("❌ Нельзя добавить администратора в ЧС."); return
+
+    await state.clear()
+    in_bl = is_in_reg_blacklist(target_uid)
+    disp_u = f"@{target_uname}" if target_uname else "без юза"
+    btn = (
+        InlineKeyboardButton(text="🗑 Удалить из ЧС", callback_data=f"staff_bl_rem_{target_uid}")
+        if in_bl else
+        InlineKeyboardButton(text="➕ Добавить в ЧС", callback_data=f"staff_bl_add_{target_uid}_{target_uname or ''}")
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [btn],
+        [InlineKeyboardButton(text="⬅️ К списку ЧС", callback_data="staff_reg_bl")],
+    ])
+    await msg.answer(
+        f"Пользователь: <b>{disp_u}</b>\n"
+        f"Статус в ЧС: <b>{'В ЧС' if in_bl else 'Не в ЧС'}</b>",
+        reply_markup=kb)
+
+@router.callback_query(F.data.startswith("staff_bl_add_"))
+async def staff_bl_add_cb(cq: CallbackQuery):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    parts = cq.data.split("_", 4)
+    uid = int(parts[3])
+    uname = parts[4] if len(parts) > 4 and parts[4] else None
+    if not uname:
+        u = db_get_user(uid)
+        uname = u["username"] if u else None
+    db_reg_bl_add(uid, uname)
+    disp_u = f"@{uname}" if uname else "без юза"
+    await safe_edit(cq, f"✅ Пользователь <b>{disp_u}</b> добавлен в ЧС.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К списку ЧС", callback_data="staff_reg_bl")]]))
+    await cq.answer("Добавлено в ЧС")
+
+@router.callback_query(F.data.startswith("staff_bl_rem_"))
+async def staff_bl_rem_cb(cq: CallbackQuery):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    uid = int(cq.data.split("_")[3])
+    db_reg_bl_remove(uid)
+    await safe_edit(cq, "✅ Пользователь удалён из ЧС.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Удалено из ЧС", callback_data="staff_reg_bl")]]))
+    await cq.answer("Удалено из ЧС")
+
+# --- Balances (Admin + Helper) ---
+@router.callback_query(F.data == "staff_users")
+async def staff_users(cq: CallbackQuery):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    users = db_get_users_balances(50)
+    total_bal = round(sum(u["balance"] for u in users), 2)
+    text = f"👥 <b>Балансы пользователей</b> (всего в списке: {len(users)}, сумма: <b>{total_bal:.2f}₽</b>)\n\n"
+    if not users:
+        text += "<i>Пользователей пока нет.</i>"
+    else:
+        for idx, u in enumerate(users, 1):
+            uname = f"@{u['username']}" if u["username"] else "пользователь"
+            bank = u["bank"] or "—"
+            ban_mark = " 🚫БАН" if u["banned"] else ""
+            text += f"{idx}. {uname} — <b>{u['balance']:.2f}₽</b> [{bank}]{ban_mark}\n"
+    rows = []
+    if is_admin(cq.from_user.id):
+        rows.append([InlineKeyboardButton(text="💳 Изменить баланс", callback_data="adm_bal_start")])
+    rows.append([InlineKeyboardButton(text="🔍 История игрока", callback_data="staff_user_hist_ask")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_helper" if is_helper(cq.from_user.id) else "menu_admin")])
+    await safe_edit(cq, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cq.answer()
+
+@router.callback_query(F.data == "adm_bal_start")
+async def adm_bal_start(cq: CallbackQuery, state: FSMContext):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    await state.clear()
+    await state.set_state(AdminBalanceEdit.user_query)
+    await safe_edit(cq,
+        "💳 <b>Начисление / списание баланса</b>\n\n"
+        "Введите <b>@username</b> или <b>ID</b> пользователя:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="menu_admin")]]))
+    await cq.answer()
+
+@router.message(AdminBalanceEdit.user_query)
+async def adm_bal_user(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите @username, ID или /cancel."); return
+    u = db_find_user(msg.text)
+    if not u:
+        await msg.answer("❌ Пользователь не найден. Попробуйте ещё раз или /cancel:"); return
+    await state.update_data(target_uid=u["user_id"])
+    await state.set_state(AdminBalanceEdit.delta)
+    uname = f"@{u['username']}" if u["username"] else "пользователь"
+    await msg.answer(
+        f"👤 Игрок: <b>{uname}</b>\n"
+        f"💵 Текущий баланс: <b>{u['balance']:.2f}₽</b>\n\n"
+        f"Введите сумму изменения (например, <code>+500</code> или <code>-200</code>):")
+
+@router.message(AdminBalanceEdit.delta)
+async def adm_bal_delta(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите число или /cancel."); return
+    try:
+        delta = round(float(msg.text.replace(",", ".").strip()), 2)
+    except ValueError:
+        await msg.answer("Введите корректное число (например, 100 или -50)."); return
+    if delta == 0:
+        await msg.answer("Сумма не может быть равна 0."); return
+    data = await state.get_data()
+    uid = data.get("target_uid")
+    u = db_get_user(uid) if uid else None
+    if not u:
+        await state.clear()
+        await msg.answer("❌ Пользователь не найден.", reply_markup=admin_menu_kb()); return
+    if u["balance"] + delta < 0:
+        await msg.answer(f"❌ Нельзя уйти в минус. Текущий баланс: {u['balance']:.2f}₽"); return
+    db_change_balance(uid, delta)
+    if delta > 0:
+        db_log_game(uid, "admin_adjust", 0.0, delta, "manual credit")
+    else:
+        db_log_game(uid, "admin_adjust", abs(delta), 0.0, "manual debit")
+    await state.clear()
+    new_u = db_get_user(uid)
+    uname = f"@{new_u['username']}" if new_u["username"] else "пользователь"
+    sign = "+" if delta > 0 else ""
+    try:
+        if delta > 0:
+            await msg.bot.send_message(uid, f"💰 Администратор начислил вам <b>+{delta:.2f}₽</b>\n💵 Баланс: <b>{new_u['balance']:.2f}₽</b>")
+        else:
+            await msg.bot.send_message(uid, f"💸 Администратор списал с вашего баланса <b>{delta:.2f}₽</b>\n💵 Баланс: <b>{new_u['balance']:.2f}₽</b>")
+    except Exception:
+        pass
+    await msg.answer(
+        f"✅ Баланс игрока <b>{uname}</b> изменён на <b>{sign}{delta:.2f}₽</b>\n"
+        f"💵 Новый баланс: <b>{new_u['balance']:.2f}₽</b>",
+        reply_markup=admin_menu_kb())
+
+@router.callback_query(F.data == "adm_ban_start")
+async def adm_ban_start(cq: CallbackQuery, state: FSMContext):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    await state.clear()
+    await state.set_state(AdminBanManage.user_query)
+    await safe_edit(cq,
+        "🔨 <b>Бан / Разбан игрока</b>\n\n"
+        "Введите <b>@username</b> или <b>ID</b> пользователя:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="menu_admin")]]))
+    await cq.answer()
+
+@router.message(AdminBanManage.user_query)
+async def adm_ban_user(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id):
+        return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите @username, ID или /cancel."); return
+    u = db_find_user(msg.text)
+    if not u:
+        await msg.answer("❌ Пользователь не найден. Попробуйте ещё раз или /cancel:"); return
+    if is_admin(u["user_id"]):
+        await msg.answer("❌ Нельзя заблокировать администратора."); return
+    await state.clear()
+    uname = f"@{u['username']}" if u["username"] else "пользователь"
+    is_banned = bool(u["banned"])
+    status_txt = "🚫 Заблокирован" if is_banned else "✅ Активен"
+    action_btn = (
+        InlineKeyboardButton(text="✅ Разбанить", callback_data=f"adm_unban_{u['user_id']}")
+        if is_banned else
+        InlineKeyboardButton(text="🚫 Забанить", callback_data=f"adm_ban_{u['user_id']}")
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [action_btn],
+        [InlineKeyboardButton(text="⬅️ В админ меню", callback_data="menu_admin")],
+    ])
+    await msg.answer(
+        f"👤 Игрок: <b>{uname}</b>\n"
+        f"💵 Баланс: <b>{u['balance']:.2f}₽</b>\n"
+        f"Статус: <b>{status_txt}</b>",
+        reply_markup=kb)
+
+@router.callback_query(F.data.startswith("adm_ban_"))
+async def adm_ban_exec(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    uid = int(cq.data.split("_")[2])
+    u = db_get_user(uid)
+    if not u:
+        await cq.answer("Пользователь не найден", show_alert=True); return
+    db_set_user_banned(uid, 1)
+    try:
+        await cq.bot.send_message(uid, f"⛔ Вы были заблокированы администратором. По вопросам: @{ADMIN_USERNAME}")
+    except Exception:
+        pass
+    uname = f"@{u['username']}" if u["username"] else "пользователь"
+    await safe_edit(cq, f"🚫 Пользователь <b>{uname}</b> заблокирован.", reply_markup=admin_menu_kb())
+    await cq.answer("Забанен")
+
+@router.callback_query(F.data.startswith("adm_unban_"))
+async def adm_unban_exec(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    uid = int(cq.data.split("_")[2])
+    u = db_get_user(uid)
+    if not u:
+        await cq.answer("Пользователь не найден", show_alert=True); return
+    db_set_user_banned(uid, 0)
+    try:
+        await cq.bot.send_message(uid, "✅ Ваш аккаунт разблокирован! Нажмите /start для входа.")
+    except Exception:
+        pass
+    uname = f"@{u['username']}" if u["username"] else "пользователь"
+    await safe_edit(cq, f"✅ Пользователь <b>{uname}</b> разблокирован.", reply_markup=admin_menu_kb())
+    await cq.answer("Разбанен")
+
+# --- Game logs (Admin + Helper) ---
+@router.callback_query(F.data == "staff_user_hist_ask")
+async def staff_user_hist_ask(cq: CallbackQuery, state: FSMContext):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    await state.set_state(StaffUserHistory.query)
+    await safe_edit(cq,
+        "🔍 Введите <b>@username</b> или <b>ID</b> игрока для просмотра его истории игр:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="staff_game_logs")]]))
+    await cq.answer()
+
+@router.message(StaffUserHistory.query)
+async def staff_user_hist_msg(msg: Message, state: FSMContext):
+    if not can_manage_events_or_announce(msg.from_user.id):
+        return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите @username, ID или /cancel."); return
+    target_user = db_find_user(msg.text)
+    await state.clear()
+    back_cb = "menu_helper" if is_helper(msg.from_user.id) else "menu_admin"
+    back_lbl = "⬅️ В панель помощника" if is_helper(msg.from_user.id) else "⬅️ В админ меню"
+    if not target_user:
+        await msg.answer("❌ Пользователь не найден.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=back_lbl, callback_data=back_cb)]])); return
+    logs = db_get_recent_game_logs(20, user_id=target_user["user_id"])
+    uname = f"@{target_user['username']}" if target_user["username"] else "пользователь"
+    text = (f"🎮 <b>История игрока {uname}</b>\n"
+            f"💵 Текущий баланс: <b>{target_user['balance']:.2f}₽</b>\n\n")
+    if not logs:
+        text += "<i>Игровых операций пока нет.</i>"
+    else:
+        for l in logs:
+            net_sign = "+" if l["net"] > 0 else ""
+            det = f" ({l['details']})" if l["details"] else ""
+            text += f"• [{l['game']}] ставка {l['bet']:.0f}₽ → выплата {l['payout']:.0f}₽ (<b>{net_sign}{l['net']:.0f}₽</b>){det}\n"
+    await msg.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔍 Другой игрок", callback_data="staff_user_hist_ask")],
+        [InlineKeyboardButton(text=back_lbl, callback_data=back_cb)],
+    ]))
+
+@router.callback_query(F.data == "staff_game_logs")
+async def staff_game_logs(cq: CallbackQuery):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    stats = db_get_game_stats()
+    logs = db_get_recent_game_logs(20)
+    text = (f"🎮 <b>История игр</b>\n\n"
+            f"Всего операций: <b>{stats['cnt']}</b>\n"
+            f"Сумма ставок: <b>{stats['total_bet']:.2f}₽</b>\n"
+            f"Выплачено: <b>{stats['total_payout']:.2f}₽</b>\n\n")
+    if not logs:
+        text += "<i>Записей пока нет.</i>"
+    else:
+        for l in logs:
+            u = db_get_user(l["user_id"])
+            uname = f"@{u['username']}" if u and u["username"] else "пользователь"
+            net_sign = "+" if l["net"] > 0 else ""
+            text += f"• #{l['id']} {uname} [{l['game']}] ставка {l['bet']:.0f}₽ → {l['payout']:.0f}₽ ({net_sign}{l['net']:.0f}₽)\n"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔍 Поиск по игроку", callback_data="staff_user_hist_ask")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_helper" if is_helper(cq.from_user.id) else "menu_admin")],
+    ])
+    await safe_edit(cq, text, reply_markup=kb)
+    await cq.answer()
+
+# --- Broadcast (Admin + Helper) ---
+@router.callback_query(F.data == "staff_broadcast")
+async def staff_broadcast_start(cq: CallbackQuery, state: FSMContext):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    await state.clear()
+    await state.set_state(StaffBroadcast.title_desc)
+    await safe_edit(cq,
+        "📢 <b>Новое объявление</b>\n\n"
+        "Шаг 1. Отправьте название и описание через запятую:\n\n"
+        "<code>Название, Описание объявления</code>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="menu_helper" if is_helper(cq.from_user.id) else "menu_admin")]]))
+    await cq.answer()
+
+@router.message(StaffBroadcast.title_desc)
+async def staff_broadcast_title_desc(msg: Message, state: FSMContext):
+    if not can_manage_events_or_announce(msg.from_user.id): return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите текст или /cancel."); return
+    text = msg.text.strip()
+    if "," not in text:
+        await msg.answer("Формат: <code>Название, Описание</code>"); return
+    title, description = text.split(",", 1)
+    title = title.strip(); description = description.strip()
+    if len(title) < 2 or len(title) > 100:
+        await msg.answer("Название должно быть от 2 до 100 символов."); return
+    if not description:
+        await msg.answer("Добавьте описание."); return
+    await state.update_data(bc_title=title, bc_description=description)
+    await state.set_state(StaffBroadcast.photo)
+    await msg.answer("Шаг 2. Отправьте <b>фото</b> для объявления (или /cancel):")
+
+@router.message(StaffBroadcast.photo, F.photo)
+async def staff_broadcast_photo(msg: Message, state: FSMContext):
+    if not can_manage_events_or_announce(msg.from_user.id): return
+    file_id = msg.photo[-1].file_id
+    data = await state.get_data()
+    title = data.get("bc_title"); description = data.get("bc_description")
+    if not title or not description:
+        await msg.answer("Сессия истекла, начните заново."); await state.clear(); return
+    await state.update_data(bc_photo=file_id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Опубликовать", callback_data="staff_broadcast_send")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="menu_helper" if is_helper(msg.from_user.id) else "menu_admin")],
+    ])
+    caption = f"📢 <b>Предпросмотр объявления</b>\n\n<b>{title}</b>\n\n{description}"
+    await msg.answer_photo(file_id, caption=caption, reply_markup=kb)
+
+@router.message(StaffBroadcast.photo)
+async def staff_broadcast_photo_wrong(msg: Message):
+    if not can_manage_events_or_announce(msg.from_user.id): return
+    await msg.answer("Отправьте именно <b>фото</b> (не текст) или /cancel.")
+
+@router.callback_query(F.data == "staff_broadcast_send")
+async def staff_broadcast_send(cq: CallbackQuery, state: FSMContext):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    data = await state.get_data()
+    title = data.get("bc_title"); description = data.get("bc_description")
+    photo = data.get("bc_photo")
+    if not all([title, description, photo]):
+        await cq.answer("Сессия истекла", show_alert=True); return
+    await state.clear()
+    users = db_get_all_users()
+    await cq.answer("Рассылка начата")
+    status_msg = await cq.message.answer(
+        f"📢 Распространяем объявление...\n\n"
+        f"Получателей: <b>{len(users)}</b>")
+    try: await cq.message.delete()
+    except: pass
+    success = 0; failed = 0
+    for u in users:
+        try:
+            await cq.bot.send_photo(u["user_id"], photo,
+                caption=f"📢 <b>{title}</b>\n\n{description}")
+            success += 1
+        except Exception as e:
+            failed += 1
+            logging.warning(f"broadcast to {u['user_id']} failed: {e}")
+        await asyncio.sleep(0.05)
+    try:
+        await status_msg.edit_text(
+            f"✅ <b>Объявление отправлено!</b>\n\n"
+            f"Доставлено: {success}\n"
+            f"Ошибок: {failed}")
+    except:
+        await cq.message.answer(
+            f"✅ <b>Объявление отправлено!</b>\n\n"
+            f"Доставлено: {success}\n"
+            f"Ошибок: {failed}")
+
+@router.callback_query(F.data == "adm_tx")
+async def adm_tx(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id): return
+    deps = db_get_recent_deposits(15)
+    wds = db_get_recent_withdrawals(15)
+    orders = db_get_recent_orders(15)
+    text = "📊 <b>Последние транзакции</b>\n\n"
+    text += "<b>💰 Пополнения:</b>\n"
+    if not deps:
+        text += "<i>нет</i>\n"
+    else:
+        for d in deps:
+            u = db_get_user(d["user_id"])
+            uname = (u["username"] if u and u["username"] else "пользователь")
+            text += f"• #{d['id']} @{uname} — {d['amount']:.0f}₽ [{d['status']}]\n"
+    text += "\n<b>💸 Выводы:</b>\n"
+    if not wds:
+        text += "<i>нет</i>\n"
+    else:
+        for w in wds:
+            u = db_get_user(w["user_id"])
+            uname = (u["username"] if u and u["username"] else "пользователь")
+            text += f"• #{w['id']} @{uname} — {w['amount']:.0f}₽ ({w['bank']}) [{w['status']}]\n"
+    text += "\n<b>🛒 Заказы:</b>\n"
+    if not orders:
+        text += "<i>нет</i>\n"
+    else:
+        for o in orders:
+            text += f"• #{o['id']} {o['product_name']} x{o['quantity']} — {o['total']:.0f}₽ [{o['status']}]\n"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_admin")]])
+    await safe_edit(cq, text, reply_markup=kb)
+    await cq.answer()
+
+# --- Promocodes (Admin) ---
+@router.callback_query(F.data == "adm_promo")
+async def adm_promo(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not is_admin(cq.from_user.id): return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Создать промокод", callback_data="adm_promo_create")],
+        [InlineKeyboardButton(text="📋 Список и удаление промокодов", callback_data="adm_promo_list")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_admin")],
+    ])
+    await safe_edit(cq, "🎟 <b>Управление промокодами</b>", reply_markup=kb)
+    await cq.answer()
+
+@router.callback_query(F.data == "adm_promo_create")
+async def adm_promo_create(cq: CallbackQuery, state: FSMContext):
+    if not is_admin(cq.from_user.id): return
+    await state.set_state(AdminPromoCreate.input_data)
+    await safe_edit(cq,
+        "➕ <b>Создание промокода</b>\n\n"
+        "Отправьте одним сообщением:\n"
+        "<code>КОД СУММА [СРОК]</code>\n\n"
+        "Срок можно указать в минутах (например <code>30m</code>) или днях (например <code>7d</code>), либо не указывать:\n"
+        "• <code>BONUS100 100 3d</code> (работает 3 дня)\n"
+        "• <code>BLITZ50 50 45m</code> (работает 45 минут)\n"
+        "• <code>START25 25</code> (бессрочный)",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_promo")]]))
+    await cq.answer()
+
+@router.message(AdminPromoCreate.input_data)
+async def adm_promo_create_msg(msg: Message, state: FSMContext):
+    if not is_admin(msg.from_user.id): return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите данные или /cancel."); return
+    parts = msg.text.strip().split()
+    if len(parts) not in (2, 3):
+        await msg.answer("Формат: <code>КОД СУММА [СРОК]</code>"); return
+    code = parts[0].upper()
+    try:
+        amount = float(parts[1].replace(",", "."))
+    except ValueError:
+        await msg.answer("Сумма должна быть числом."); return
+    if amount <= 0:
+        await msg.answer("Сумма должна быть больше 0."); return
+    expires_at = None
+    dur_label = "бессрочный"
+    if len(parts) == 3:
+        sec = parse_duration_arg(parts[2])
+        if sec is None:
+            await msg.answer("Неверный срок. Укажите минуты (например <code>30m</code>) или дни (например <code>7d</code>)."); return
+        expires_at = time.time() + sec
+        dur_label = parts[2].strip()
+    if not db_promo_add(code, amount, expires_at):
+        await msg.answer("❌ Промокод с таким названием уже существует."); return
+    await state.clear()
+    await msg.answer(
+        f"✅ Промокод <code>{code}</code> на <b>{amount:.2f}₽</b> создан (срок: {dur_label}).",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К промокодам", callback_data="adm_promo")]]))
+
+@router.callback_query(F.data == "adm_promo_list")
+async def adm_promo_list(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id): return
+    promos = db_promo_list()
+    if not promos:
+        text = "Промокодов нет."
+        rows = [[InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_promo")]]
+    else:
+        text = "🎟 <b>Промокоды:</b>\n\n"
+        rows = []
+        for p in promos:
+            exp_str = format_promo_expiry(p["expires_at"])
+            text += f"• <code>{p['code']}</code> → <b>{p['amount']:.2f}₽</b> ({exp_str})\n"
+            rows.append([InlineKeyboardButton(text=f"🗑 Удалить {p['code']}", callback_data=f"adm_promo_del_{p['id']}")])
+        rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_promo")])
+    await safe_edit(cq, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("adm_promo_del_"))
+async def adm_promo_del_cb(cq: CallbackQuery):
+    if not is_admin(cq.from_user.id): return
+    pid = int(cq.data.split("_")[3])
+    p = db_promo_get_by_id(pid)
+    if p:
+        db_promo_del(pid)
+    await adm_promo_list(cq)
+
+# --- Events Management (Admin + Helper: create, finish/disable, cancel with refund) ---
+@router.callback_query(F.data == "staff_events_menu")
+async def staff_events_menu(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    back_cb = "menu_helper" if is_helper(cq.from_user.id) else "menu_admin"
+    events = db_get_all_events(15)
+    text = "🎯 <b>Управление событиями</b>\n\n"
+    rows = [
+        [InlineKeyboardButton(text="➕ Создать событие", callback_data="staff_ev_create_start")],
+    ]
+    if not events:
+        text += "<i>Событий пока нет.</i>"
+    else:
+        for e in events:
+            st = e["status"]
+            text += f"• #{e['id']} <b>{e['name']}</b> [{st}] ({e['opt1']} x{e['coef1']} / {e['opt2']} x{e['coef2']})\n"
+            if st == "open":
+                rows.append([
+                    InlineKeyboardButton(text=f"🏆 Поб.1 ({e['name'][:12]})", callback_data=f"staff_ev_win_{e['id']}_1"),
+                    InlineKeyboardButton(text=f"🏆 Поб.2 ({e['name'][:12]})", callback_data=f"staff_ev_win_{e['id']}_2"),
+                ])
+                rows.append([
+                    InlineKeyboardButton(text=f"❌ Отменить и вернуть ставки #{e['id']}", callback_data=f"staff_ev_cancel_{e['id']}"),
+                ])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
+    await safe_edit(cq, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await cq.answer()
+
+@router.callback_query(F.data == "staff_ev_create_start")
+async def staff_ev_create_start(cq: CallbackQuery, state: FSMContext):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    await state.set_state(StaffCreateEvent.params)
+    await safe_edit(cq,
+        "➕ <b>Создание события</b>\n\n"
+        "Отправьте одной строкой:\n"
+        "<code>название_события вариант1 вариант2 коэф1 коэф2</code>\n\n"
+        "Пример: <code>Матч_Дня П1 П2 1.6 2.1</code>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="staff_events_menu")]]))
+    await cq.answer()
+
+@router.message(StaffCreateEvent.params)
+async def staff_ev_create_msg(msg: Message, state: FSMContext):
+    if not can_manage_events_or_announce(msg.from_user.id): return
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите параметры или /cancel."); return
+    parts = msg.text.strip().split()
+    if len(parts) != 5:
+        await msg.answer("Формат: <code>название_события вариант1 вариант2 коэф1 коэф2</code>"); return
+    name, o1, o2, c1s, c2s = parts
+    name = name.replace("_", " "); o1 = o1.replace("_", " "); o2 = o2.replace("_", " ")
+    try:
+        c1 = float(c1s.replace(",", ".")); c2 = float(c2s.replace(",", "."))
+    except ValueError:
+        await msg.answer("Коэффициенты должны быть числами."); return
+    if c1 <= 1.0 or c2 <= 1.0:
+        await msg.answer("Коэффициенты должны быть больше 1.0."); return
+    if db_get_event_by_name(name):
+        await msg.answer("❌ Событие с таким названием уже есть."); return
+    db_create_event(name, o1, o2, c1, c2)
+    await state.clear()
+    await msg.answer(
+        f"✅ Событие «<b>{name}</b>» создано:\n1) {o1} — x{c1}\n2) {o2} — x{c2}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К событиям", callback_data="staff_events_menu")]]))
+
+@router.callback_query(F.data.startswith("staff_ev_win_"))
+async def staff_ev_win_cb(cq: CallbackQuery):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    parts = cq.data.split("_")
+    eid = int(parts[3]); w = int(parts[4])
+    ev = db_get_event(eid)
+    if not ev or ev["status"] != "open":
+        await cq.answer("Событие уже закрыто или отменено", show_alert=True); return
+    coef = ev["coef1"] if w == 1 else ev["coef2"]
+    bets = db_get_event_bets(eid)
+    win_count = 0
+    for b in bets:
+        if b["option"] == w:
+            payout = round(b["amount"] * coef, 2)
+            db_change_balance(b["user_id"], payout)
+            db_update_bet_status(b["id"], "win")
+            try: await cq.bot.send_message(b["user_id"], f"🎉 Ставка на «{ev['name']}» выиграла! +{payout:.2f}₽")
+            except: pass
+            win_count += 1
+        else:
+            db_update_bet_status(b["id"], "lose")
+            try: await cq.bot.send_message(b["user_id"], f"😢 Ставка на «{ev['name']}» проиграла.")
+            except: pass
+    db_close_event(eid, w)
+    await cq.answer(f"Завершено. Победителей: {win_count}", show_alert=True)
+    await staff_events_menu(cq, state=None)
+
+@router.callback_query(F.data.startswith("staff_ev_cancel_"))
+async def staff_ev_cancel_cb(cq: CallbackQuery):
+    if not can_manage_events_or_announce(cq.from_user.id):
+        await cq.answer("⛔", show_alert=True); return
+    eid = int(cq.data.split("_")[3])
+    ev = db_get_event(eid)
+    ok, res_text = await _cancel_event_logic(cq.bot, ev)
+    await cq.answer(res_text[:190], show_alert=True)
+    await staff_events_menu(cq, state=None)
+
+# ==================== PVP MENU ====================
+@router.callback_query(F.data == "menu_pvp")
+async def menu_pvp(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(cq, "⚔️ <b>Игра 1 на 1</b>\n\nВыберите игру:", reply_markup=pvp_menu_kb())
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("pvp_info_"))
+async def pvp_info(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    game_type = cq.data[len("pvp_info_"):]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="▶️ Играть", callback_data=f"pvp_play_{game_type}")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_pvp")],
+    ])
+    await safe_edit(cq, INSTRUCTIONS[game_type], reply_markup=kb)
+    await cq.answer()
+
+@router.callback_query(F.data.startswith("pvp_play_"))
+async def pvp_play(cq: CallbackQuery, state: FSMContext):
+    if is_user_in_game(cq.from_user.id):
+        await cq.answer("Вы уже находитесь в игре, завершите текущую партию.", show_alert=True)
+        return
+    game_type = cq.data[len("pvp_play_"):]
+    await state.clear()
+    await state.update_data(pvp_game_type=game_type)
+    await state.set_state(PvPInvite.opponent)
+    await safe_edit(cq, "Введите @username друга для приглашения:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_pvp")]]))
+    await cq.answer()
+
+@router.message(PvPInvite.opponent)
+async def pvp_opponent(msg: Message, state: FSMContext):
+    if not msg.text or not msg.text.startswith("@"):
+        await msg.answer("Введите @username."); return
+    if is_user_in_game(msg.from_user.id):
+        await state.clear()
+        await msg.answer("Вы уже в игре, попробуйте позже."); return
+    uname = msg.text.strip()[1:]
+    opp = db_get_user_by_username(uname)
+    if not opp:
+        await msg.answer("Пользователь не найден в боте."); return
+    if opp["user_id"] == msg.from_user.id:
+        await msg.answer("Нельзя играть с собой."); return
+    if opp["banned"] or is_post_reg_blacklisted(opp["user_id"]):
+        await msg.answer("Этот пользователь недоступен."); return
+    if is_user_in_game(opp["user_id"]):
+        await msg.answer("⏳ Пользователь уже в игре, попробуйте позже."); return
+    await state.update_data(pvp_p1_id=msg.from_user.id, pvp_p2_id=opp["user_id"])
+    await state.set_state(PvPBet.amount)
+    await msg.answer(f"💰 Введите сумму ставки (мин. {MIN_PVP_BET}₽):\n\nЭта сумма будет показана вашему другу, и он сможет её согласовать или изменить.")
+
+@router.message(PvPBet.amount)
+async def pvp_bet_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_PVP_BET:
+        await msg.answer(f"Минимум {MIN_PVP_BET}₽."); return
+    data = await state.get_data()
+    p1_id = data.get("pvp_p1_id"); p2_id = data.get("pvp_p2_id")
+    game_type = data.get("pvp_game_type", "rps")
+    if not p1_id or not p2_id:
+        await msg.answer("Сессия истекла."); await state.clear(); return
+    if is_user_in_game(p2_id):
+        await state.clear()
+        await msg.answer("⏳ Пользователь уже в игре, попробуйте позже."); return
+    u = db_get_user(p1_id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+    iid = uuid.uuid4().hex[:8]
+    invites[iid] = {
+        "game": game_type,
+        "p1": p1_id, "p2": p2_id,
+        "bet": amount, "proposer": p1_id,
+    }
+    await state.clear()
+    await send_bet_proposal(msg.bot, iid, p2_id)
+    await show_main_menu(msg.bot, msg.from_user.id,
+                         text="✅ Приглашение и предложение ставки отправлены. Главное меню:")
+
+async def send_bet_proposal(bot, iid, target_id):
+    inv = invites.get(iid)
+    if not inv: return
+    proposer = db_get_user(inv["proposer"])
+    pname = (proposer["username"] if proposer and proposer["username"] else "игрок") if proposer else "игрок"
+    game_names = {
+        "rps": "✊✌️✋ Камень-Ножницы-Бумага",
+        "coin": "🪙 Орёл и решка",
+        "buckshot": "🔫 Back Shot Roulette",
+        "pvp_dice": "🎲 Кубик 1 на 1",
+        "pvp_oddeven": "🔢 Чёт / Нечет",
+    }
+    game_name = game_names.get(inv["game"], inv["game"])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"✅ Согласиться ({inv['bet']:.2f}₽)", callback_data=f"pvp_ok_{iid}")],
+        [InlineKeyboardButton(text="✏️ Изменить сумму", callback_data=f"pvp_change_{iid}")],
+        [InlineKeyboardButton(text="❌ Отказаться", callback_data=f"pvp_no_{iid}")],
+    ])
+    try:
+        await bot.send_message(target_id,
+            f"⚔️ <b>Приглашение на игру!</b>\n\n"
+            f"Игрок: @{pname}\n"
+            f"Игра: {game_name}\n"
+            f"Ставка: <b>{inv['bet']:.2f}₽</b>\n\n"
+            f"Согласиться или изменить сумму?",
+            reply_markup=kb)
+    except Exception as e:
+        logging.warning(f"send_bet_proposal failed: {e}")
+
+@router.callback_query(F.data.startswith("pvp_ok_"))
+async def pvp_accept(cq: CallbackQuery):
+    iid = cq.data[len("pvp_ok_"):]
+    inv = invites.get(iid)
+    if not inv:
+        await cq.answer("Недействительно", show_alert=True); return
+    if cq.from_user.id == inv["proposer"]:
+        await cq.answer("Вы предложили эту сумму, ждите ответа.", show_alert=True); return
+    if cq.from_user.id not in (inv["p1"], inv["p2"]):
+        await cq.answer("Не ваш запрос", show_alert=True); return
+    if is_user_in_game(inv["p1"]) or is_user_in_game(inv["p2"]):
+        invites.pop(iid, None)
+        await cq.answer("Один из игроков уже в игре, попробуйте позже.", show_alert=True); return
+    p1 = db_get_user(inv["p1"]); p2 = db_get_user(inv["p2"])
+    if not p1 or not p2:
+        invites.pop(iid, None)
+        await cq.answer("Игрок не найден", show_alert=True); return
+    if p1["balance"] < inv["bet"]:
+        invites.pop(iid, None)
+        await cq.answer("У инициатора недостаточно средств", show_alert=True)
+        for uid in (inv["p1"], inv["p2"]):
+            try: await cq.bot.send_message(uid, "❌ Игра отменена: у инициатора недостаточно средств")
+            except: pass
+        return
+    if p2["balance"] < inv["bet"]:
+        await cq.answer("У вас недостаточно средств", show_alert=True); return
+    invites.pop(iid, None)
+    amount = inv["bet"]
+    try:
+        await cq.bot.send_message(inv["p1"], f"✅ Ставка {amount:.2f}₽ согласована! Игра начинается...")
+    except: pass
+    try: await cq.message.edit_text(f"✅ Вы согласились! Ставка {amount:.2f}₽. Игра начинается...")
+    except: pass
+    await cq.answer("Игра начинается!")
+    if inv["game"] == "rps":
+        await start_pvp_game(cq.bot, inv["p1"], inv["p2"], amount)
+    elif inv["game"] == "coin":
+        await start_coin_game(cq.bot, inv["p1"], inv["p2"], amount)
+    elif inv["game"] == "buckshot":
+        await start_buckshot_game(cq.bot, inv["p1"], inv["p2"], amount)
+    elif inv["game"] == "pvp_dice":
+        await start_pvp_dice_game(cq.bot, inv["p1"], inv["p2"], amount)
+    elif inv["game"] == "pvp_oddeven":
+        await start_oddeven_game(cq.bot, inv["p1"], inv["p2"], amount)
+
+@router.callback_query(F.data.startswith("pvp_change_"))
+async def pvp_change(cq: CallbackQuery, state: FSMContext):
+    iid = cq.data[len("pvp_change_"):]
+    inv = invites.get(iid)
+    if not inv:
+        await cq.answer("Недействительно", show_alert=True); return
+    if cq.from_user.id == inv["proposer"]:
+        await cq.answer("Вы предложили эту сумму, ждите ответа.", show_alert=True); return
+    if cq.from_user.id not in (inv["p1"], inv["p2"]):
+        await cq.answer("Не ваш запрос", show_alert=True); return
+    await state.update_data(pvp_iid=iid)
+    await state.set_state(PvPBet.counter)
+    try:
+        await cq.message.edit_text(f"✏️ Введите вашу сумму ставки (мин. {MIN_PVP_BET}₽):")
+    except: pass
+    await cq.answer()
+
+@router.message(PvPBet.counter)
+async def pvp_counter_amount(msg: Message, state: FSMContext):
+    if not msg.text or msg.text.startswith("/"):
+        await msg.answer("Введите сумму или /cancel."); return
+    try: amount = float(msg.text.replace(",", ".").strip())
+    except: await msg.answer("Введите число."); return
+    if amount < MIN_PVP_BET:
+        await msg.answer(f"Минимум {MIN_PVP_BET}₽."); return
+    data = await state.get_data()
+    iid = data.get("pvp_iid")
+    inv = invites.get(iid)
+    if not inv:
+        await msg.answer("Приглашение истекло."); await state.clear(); return
+    if msg.from_user.id not in (inv["p1"], inv["p2"]):
+        await msg.answer("Не ваш запрос."); await state.clear(); return
+    u = db_get_user(msg.from_user.id)
+    if u["balance"] < amount:
+        await msg.answer(f"❌ Недостаточно средств. Баланс: {u['balance']:.2f}₽"); return
+    other = inv["p1"] if msg.from_user.id == inv["p2"] else inv["p2"]
+    if is_user_in_game(other):
+        invites.pop(iid, None)
+        await state.clear()
+        await msg.answer("⏳ Пользователь уже в игре, попробуйте позже."); return
+    inv["bet"] = amount
+    inv["proposer"] = msg.from_user.id
+    await state.clear()
+    await send_bet_proposal(msg.bot, iid, other)
+    await msg.answer(f"✅ Новая ставка {amount:.2f}₽ отправлена на подтверждение.")
+
+@router.callback_query(F.data.startswith("pvp_no_"))
+async def pvp_decline(cq: CallbackQuery):
+    iid = cq.data[len("pvp_no_"):]
+    inv = invites.get(iid)
+    if not inv:
+        await cq.answer("Недействительно", show_alert=True); return
+    if cq.from_user.id not in (inv["p1"], inv["p2"]):
+        await cq.answer("Не ваш запрос", show_alert=True); return
+    invites.pop(iid, None)
+    other = inv["p1"] if cq.from_user.id == inv["p2"] else inv["p2"]
+    uname = cq.from_user.username or "игрок"
+    try: await cq.bot.send_message(other, f"❌ @{uname} отказался от игры.")
+    except: pass
+    try: await cq.message.edit_text("Вы отказались от игры.")
+    except: pass
+    await cq.answer()
+
+# ==================== PVP: RPS ====================
+RPS_EMOJI = {"rock": "✊ Камень", "scissors": "✌️ Ножницы", "paper": "✋ Бумага"}
+RPS_BEATS = {"rock": "scissors", "scissors": "paper", "paper": "rock"}
+
+def rps_winner(c1, c2):
+    if c1 == c2: return 0
+    if RPS_BEATS[c1] == c2:
+        return 1
+    return 2
+
+async def send_round_kb(bot, gid, uid):
+    global _kmn_file_id
+    game = active_games.get(gid)
+    if not game: return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✊ Камень", callback_data=f"rps_{gid}_{game['round']}_rock")],
+        [InlineKeyboardButton(text="✌️ Ножницы", callback_data=f"rps_{gid}_{game['round']}_scissors")],
+        [InlineKeyboardButton(text="✋ Бумага", callback_data=f"rps_{gid}_{game['round']}_paper")],
+    ])
+    caption = (f"🎮 <b>Раунд {game['round']}</b> (до {RPS_WIN_TARGET} побед)\n\n"
+               f"Счёт: <b>{game['p1_wins']} : {game['p2_wins']}</b>\n"
+               f"Ставка: <b>{game['bet']:.2f}₽</b>\n\n"
+               f"✊ ⇄ ✌️ ⇄ ✋\n"
+               f"⏱ У вас <b>{RPS_TIMEOUT} секунд</b>:")
+    try:
+        old = game["msg_ids"].get(uid)
+        if old:
+            try: await bot.delete_message(uid, old)
+            except: pass
+        m = None
+        if _kmn_file_id:
+            try:
+                m = await bot.send_animation(uid, _kmn_file_id, caption=caption, reply_markup=kb)
+            except Exception as e:
+                logging.warning(f"send_animation(file_id) failed: {e}")
+                m = None
+        if m is None and os.path.exists(KMN_GIF_PATH):
+            try:
+                m = await bot.send_animation(uid, FSInputFile(KMN_GIF_PATH), caption=caption, reply_markup=kb)
+                if m.animation:
+                    _kmn_file_id = m.animation.file_id
+            except Exception as e:
+                logging.warning(f"send_animation(file) failed: {e}")
+                m = None
+        if m is None:
+            m = await bot.send_message(uid, caption, reply_markup=kb)
+        game["msg_ids"][uid] = m.message_id
+    except Exception as e:
+        logging.warning(f"send_round_kb: {e}")
+
+async def start_round(bot, gid):
+    game = active_games.get(gid)
+    if not game: return
+    game["round"] += 1; game["p1_choice"] = None; game["p2_choice"] = None; game["resolved"] = False
+    for uid in (game["p1"], game["p2"]):
+        await send_round_kb(bot, gid, uid)
+    rn = game["round"]
+    game["task"] = asyncio.create_task(round_timeout(bot, gid, rn))
+
+async def round_timeout(bot, gid, rn):
+    try: await asyncio.sleep(RPS_TIMEOUT)
+    except asyncio.CancelledError: return
+    game = active_games.get(gid)
+    if not game or game["round"] != rn or game["resolved"]: return
+    game["resolved"] = True
+    for uid in (game["p1"], game["p2"]):
+        try: await bot.send_message(uid, f"⏱ Раунд {rn} — ничья по таймауту. Переигрываем.")
+        except: pass
+    await asyncio.sleep(1)
+    if gid in active_games:
+        await start_round(bot, gid)
+
+async def start_pvp_game(bot, p1, p2, amount):
+    p1u = db_get_user(p1); p2u = db_get_user(p2)
+    if not p1u or not p2u: return
+    if p1u["balance"] < amount or p2u["balance"] < amount:
+        for uid in (p1, p2):
+            try: await bot.send_message(uid, "❌ Недостаточно средств. Игра отменена.")
+            except: pass
+        return
+    cleanup_user_games(p1)
+    cleanup_user_games(p2)
+    db_change_balance(p1, -amount)
+    db_change_balance(p2, -amount)
+    gid = uuid.uuid4().hex[:8]
+    active_games[gid] = {
+        "p1": p1, "p2": p2, "bet": amount,
+        "round": 0, "p1_wins": 0, "p2_wins": 0,
+        "p1_choice": None, "p2_choice": None,
+        "resolved": False, "msg_ids": {}, "task": None,
+    }
+    try:
+        await start_round(bot, gid)
+    except Exception:
+        cleanup_game_by_id(gid)
+        raise
+
+@router.callback_query(F.data.startswith("rps_"))
+async def rps_choice(cq: CallbackQuery):
+    parts = cq.data.split("_")
+    if len(parts) != 4:
+        await cq.answer(); return
+    _, gid, rn_s, choice = parts
+    try: rn = int(rn_s)
+    except: await cq.answer(); return
+    game = active_games.get(gid)
+    if not game or game["round"] != rn or game["resolved"]:
+        await cq.answer("Раунд уже завершён", show_alert=True); return
+    if cq.from_user.id not in (game["p1"], game["p2"]):
+        await cq.answer("Не ваш ход", show_alert=True); return
+    if cq.from_user.id == game["p1"]:
+        if game["p1_choice"]: await cq.answer("Вы уже сделали выбор", show_alert=True); return
+        game["p1_choice"] = choice
+    else:
+        if game["p2_choice"]: await cq.answer("Вы уже сделали выбор", show_alert=True); return
+        game["p2_choice"] = choice
+    await cq.answer(f"Выбрано: {RPS_EMOJI[choice]}")
+    if game["p1_choice"] and game["p2_choice"]:
+        game["resolved"] = True
+        if game.get("task"):
+            try: game["task"].cancel()
+            except: pass
+
+        c1 = game["p1_choice"]
+        c2 = game["p2_choice"]
+
+        w = rps_winner(c1, c2)
+        if w == 1: game["p1_wins"] += 1
+        elif w == 2: game["p2_wins"] += 1
+        p1u = db_get_user(game["p1"]); p2u = db_get_user(game["p2"])
+        p1n = (p1u["username"] if p1u and p1u["username"] else "P1") if p1u else "P1"
+        p2n = (p2u["username"] if p2u and p2u["username"] else "P2") if p2u else "P2"
+        reveal_msgs = {}
+        for uid in (game["p1"], game["p2"]):
+            try:
+                old = game["msg_ids"].pop(uid, None)
+                if old:
+                    try: await cq.bot.delete_message(uid, old)
+                    except: pass
+                reveal_msgs[uid] = await cq.bot.send_message(
+                    uid,
+                    f"🎮 <b>Раунд {rn}</b>\n\n"
+                    f"❓  <b>VS</b>  ❓\n\n"
+                    f"<i>Раскрываем руки...</i>")
+            except: reveal_msgs[uid] = None
+        await asyncio.sleep(0.55)
+
+        result_text = (f"🎮 <b>Раунд {rn}</b>\n\n"
+                       f"<b>{RPS_EMOJI[c1]}</b>  ⚔️  <b>{RPS_EMOJI[c2]}</b>\n\n")
+        if w == 0: result_text += "🤝 Ничья! Переигрываем."
+        elif w == 1: result_text += f"🏆 Очко забирает @{p1n}"
+        else: result_text += f"🏆 Очко забирает @{p2n}"
+        result_text += f"\n\nСчёт: <b>{game['p1_wins']} : {game['p2_wins']}</b>"
+        for uid in (game["p1"], game["p2"]):
+            try:
+                m = reveal_msgs.get(uid)
+                if m:
+                    await m.edit_text(result_text)
+                else:
+                    await cq.bot.send_message(uid, result_text)
+            except: pass
+        await asyncio.sleep(2)
+        if game["p1_wins"] >= RPS_WIN_TARGET or game["p2_wins"] >= RPS_WIN_TARGET:
+            winner = game["p1"] if game["p1_wins"] >= RPS_WIN_TARGET else game["p2"]
+            loser = game["p2"] if winner == game["p1"] else game["p1"]
+            db_change_balance(winner, game["bet"] * 2)
+            db_log_game(winner, "rps", game["bet"], game["bet"] * 2, f"{game['p1_wins']}:{game['p2_wins']}")
+            db_log_game(loser, "rps", game["bet"], 0.0, f"{game['p1_wins']}:{game['p2_wins']}")
+            for uid in (game["p1"], game["p2"]):
+                try:
+                    if uid == winner:
+                        await cq.bot.send_message(uid, f"🏆 <b>ПОБЕДА!</b>\nВыигрыш: +{game['bet']*2:.2f}₽\n💵 Баланс: {db_get_user(uid)['balance']:.2f}₽")
+                    else:
+                        await cq.bot.send_message(uid, f"😢 Поражение.\nПотеряно: {game['bet']:.2f}₽\n💵 Баланс: {db_get_user(uid)['balance']:.2f}₽")
+                except: pass
+            cleanup_game_by_id(gid)
+        else:
+            if gid in active_games:
+                await start_round(cq.bot, gid)
+
+# ==================== PVP: COIN ====================
+async def start_coin_game(bot, p1, p2, amount):
+    p1u = db_get_user(p1); p2u = db_get_user(p2)
+    if not p1u or not p2u: return
+    if p1u["balance"] < amount or p2u["balance"] < amount:
+        for uid in (p1, p2):
+            try: await bot.send_message(uid, "❌ Недостаточно средств. Игра отменена.")
+            except: pass
+        return
+    cleanup_user_games(p1)
+    cleanup_user_games(p2)
+    db_change_balance(p1, -amount)
+    db_change_balance(p2, -amount)
+    guesser = random.choice([p1, p2])
+    other = p2 if guesser == p1 else p1
+    gid = uuid.uuid4().hex[:8]
+    coin_games[gid] = {"p1": p1, "p2": p2, "bet": amount, "guesser": guesser}
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🦅 Орёл", callback_data=f"coin_pick_{gid}_heads")],
+        [InlineKeyboardButton(text="🪙 Решка", callback_data=f"coin_pick_{gid}_tails")],
+    ])
+    try:
+        await bot.send_message(guesser, f"🪙 <b>Орёл и решка</b>\n\nВы загадываете сторону монеты!\nСтавка: {amount:.2f}₽\n\nВыберите:", reply_markup=kb)
+        await bot.send_message(other, f"🪙 <b>Орёл и решка</b>\n\nСоперник загадывает сторону монеты. Ждите результата...\nСтавка: {amount:.2f}₽")
+    except Exception as e:
+        cleanup_game_by_id(gid)
+        logging.warning(f"start_coin_game: {e}")
+
+@router.callback_query(F.data.startswith("coin_pick_"))
+async def coin_pick(cq: CallbackQuery):
+    parts = cq.data.split("_")
+    if len(parts) != 4: await cq.answer(); return
+    _, _, gid, side = parts
+    game = coin_games.get(gid)
+    if not game:
+        await cq.answer("Игра не найдена", show_alert=True); return
+    if cq.from_user.id != game["guesser"]:
+        await cq.answer("Не ваш выбор", show_alert=True); return
+    coin_games.pop(gid, None)
+    await cq.answer("Подбрасываем монету...")
+    side_name = "🦅 Орёл" if side == "heads" else "🪙 Решка"
+    other = game["p2"] if game["guesser"] == game["p1"] else game["p1"]
+    other_msg = None
+    try:
+        other_msg = await cq.bot.send_message(other, f"🪙 Соперник загадал: <b>{side_name}</b>\nПодбрасываем монету...")
+    except: pass
+
+    spin_frames = [
+        ("⬆️", "🦅", 0.24),
+        ("✨", "🪙", 0.24),
+        ("🌀", "🦅", 0.28),
+        ("🌀", "🪙", 0.34),
+        ("⬇️", "❓", 0.42),
+    ]
+    for motion, face, delay in spin_frames:
+        txt = (f"🪙 <b>Монета в воздухе...</b>\n\n"
+               f"Ваш выбор: {side_name}\n\n"
+               f"{motion}  <b>[ {face} ]</b>  {motion}")
+        try: await cq.message.edit_text(txt)
+        except: pass
+        if other_msg:
+            try:
+                await other_msg.edit_text(
+                    f"🪙 <b>Монета в воздухе...</b>\n\n"
+                    f"Выбор соперника: {side_name}\n\n"
+                    f"{motion}  <b>[ {face} ]</b>  {motion}")
+            except: pass
+        await asyncio.sleep(delay)
+
+    result = random.choice(["heads", "tails"])
+
+    result_name = "🦅 Орёл" if result == "heads" else "🪙 Решка"
+    winner = game["guesser"] if side == result else other
+    loser = other if winner == game["guesser"] else game["guesser"]
+    db_change_balance(winner, game["bet"] * 2)
+    db_log_game(winner, "coin", game["bet"], game["bet"] * 2, f"pick={side}, res={result}")
+    db_log_game(loser, "coin", game["bet"], 0.0, f"pick={side}, res={result}")
+    try:
+        await cq.message.edit_text(f"🪙 <b>Монета приземлилась!</b>\n\nВыпало: <b>{result_name}</b>")
+    except: pass
+    if other_msg:
+        try:
+            await other_msg.edit_text(f"🪙 <b>Монета приземлилась!</b>\n\nВыпало: <b>{result_name}</b>")
+        except: pass
+    for uid in (game["p1"], game["p2"]):
+        try:
+            if uid == winner:
+                await cq.bot.send_message(uid, f"🎉 <b>ПОБЕДА!</b>\n\nВыпало: {result_name}\nВыигрыш: +{game['bet']*2:.2f}₽\n💵 Баланс: {db_get_user(uid)['balance']:.2f}₽")
+            else:
+                await cq.bot.send_message(uid, f"😢 Поражение.\n\nВыпало: {result_name}\nПотеряно: {game['bet']:.2f}₽\n💵 Баланс: {db_get_user(uid)['balance']:.2f}₽")
+        except: pass
+
+# ==================== PVP: BUCKSHOT ====================
+def generate_buckshot_cylinder():
+    total = random.randint(3, 5)
+    live = random.randint(1, total - 1)
+    blanks = total - live
+    bullets = ["live"] * live + ["blank"] * blanks
+    random.shuffle(bullets)
+    return bullets
+
+async def start_buckshot_game(bot, p1, p2, amount):
+    p1u = db_get_user(p1); p2u = db_get_user(p2)
+    if not p1u or not p2u: return
+    if p1u["balance"] < amount or p2u["balance"] < amount:
+        for uid in (p1, p2):
+            try: await bot.send_message(uid, "❌ Недостаточно средств. Игра отменена.")
+            except: pass
+        return
+    cleanup_user_games(p1)
+    cleanup_user_games(p2)
+    db_change_balance(p1, -amount)
+    db_change_balance(p2, -amount)
+    cylinder = generate_buckshot_cylinder()
+    gid = uuid.uuid4().hex[:8]
+    buckshot_games[gid] = {
+        "p1": p1, "p2": p2, "bet": amount,
+        "p1_wins": 0, "p2_wins": 0,
+        "turn": p1,
+        "cylinder": cylinder, "shooter_pos": 0,
+        "live_count": cylinder.count("live"),
+        "blank_count": cylinder.count("blank"),
+        "game_over": False,
+    }
+    try:
+        await buckshot_show_turn(bot, gid)
+    except Exception:
+        cleanup_game_by_id(gid)
+        raise
+
+async def buckshot_show_turn(bot, gid):
+    game = buckshot_games.get(gid)
+    if not game or game["game_over"]: return
+    if game["shooter_pos"] >= len(game["cylinder"]):
+        game["cylinder"] = generate_buckshot_cylinder()
+        game["shooter_pos"] = 0
+        game["live_count"] = game["cylinder"].count("live")
+        game["blank_count"] = game["cylinder"].count("blank")
+        for uid in (game["p1"], game["p2"]):
+            try:
+                m = await bot.send_message(uid, "🔄 <b>Заряжаем новый барабан...</b>")
+                await asyncio.sleep(0.45)
+                await m.edit_text(f"🔄 Новая обойма: <b>{game['live_count']}</b> боевых, <b>{game['blank_count']}</b> холостых")
+            except: pass
+    turn = game["turn"]
+    other = game["p2"] if turn == game["p1"] else game["p1"]
+    score_text = f"Счёт: <b>{game['p1_wins']} : {game['p2_wins']}</b>\nЦель: {BUCKSHOT_WIN_TARGET} побед\n"
+    cylinder_text = f"🔫 Обойма: {game['live_count']} боевых, {game['blank_count']} холостых\n\n"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎯 В себя", callback_data=f"bs_self_{gid}")],
+        [InlineKeyboardButton(text="🎯 В противника", callback_data=f"bs_enemy_{gid}")],
+    ])
+    try:
+        await bot.send_message(turn, f"🔫 <b>Ваш ход!</b>\n\n{score_text}{cylinder_text}Выберите действие:", reply_markup=kb)
+        await bot.send_message(other, f"⏳ Ход соперника...\n\n{score_text}{cylinder_text}")
+    except Exception as e:
+        logging.warning(f"buckshot_show_turn: {e}")
+
+@router.callback_query(F.data.startswith("bs_self_") | F.data.startswith("bs_enemy_"))
+async def buckshot_action(cq: CallbackQuery):
+    parts = cq.data.split("_")
+    if len(parts) != 3: await cq.answer(); return
+    _, action, gid = parts
+    game = buckshot_games.get(gid)
+    if not game or game["game_over"]:
+        await cq.answer("Игра не активна", show_alert=True); return
+    if cq.from_user.id != game["turn"]:
+        await cq.answer("Не ваш ход", show_alert=True); return
+    await cq.answer()
+    if game["shooter_pos"] >= len(game["cylinder"]):
+        game["cylinder"] = generate_buckshot_cylinder()
+        game["shooter_pos"] = 0
+        game["live_count"] = game["cylinder"].count("live")
+        game["blank_count"] = game["cylinder"].count("blank")
+
+    shooter = game["turn"]
+    other = game["p2"] if shooter == game["p1"] else game["p1"]
+
+    bullet = game["cylinder"][game["shooter_pos"]]
+    game["shooter_pos"] += 1
+    if bullet == "live": game["live_count"] -= 1
+    else: game["blank_count"] -= 1
+    if action == "self":
+        if bullet == "blank":
+            pass
+        else:
+            if other == game["p1"]: game["p1_wins"] += 1
+            else: game["p2_wins"] += 1
+            game["turn"] = other
+    else:
+        if bullet == "live":
+            if shooter == game["p1"]: game["p1_wins"] += 1
+            else: game["p2_wins"] += 1
+        else:
+            game["turn"] = other
+    aim_icon = "🪞 В себя" if action == "self" else "🎯 В противника"
+
+    shot_msgs = {}
+    for uid in (game["p1"], game["p2"]):
+        try:
+            shot_msgs[uid] = await cq.bot.send_message(
+                uid,
+                f"🔫 <b>{aim_icon}</b>\n\n"
+                f"⚙️ Курок взведён... <i>Щёлк...</i>")
+        except: shot_msgs[uid] = None
+    await asyncio.sleep(0.55)
+
+    if bullet == "live":
+        outcome_line = "💥🔥 <b>БА-БАХ! БОЕВОЙ!</b> 🔥💥"
+    else:
+        outcome_line = "💨 <i>*пшик*</i> — <b>Холостой</b>"
+
+    result_text = (f"🔫 {aim_icon} — {outcome_line}\n\n"
+                   f"Счёт: <b>{game['p1_wins']} : {game['p2_wins']}</b>")
+    for uid in (game["p1"], game["p2"]):
+        try:
+            m = shot_msgs.get(uid)
+            if m:
+                await m.edit_text(result_text)
+            else:
+                await cq.bot.send_message(uid, result_text)
+        except: pass
+    await asyncio.sleep(1)
+    if game["p1_wins"] >= BUCKSHOT_WIN_TARGET or game["p2_wins"] >= BUCKSHOT_WIN_TARGET:
+        game["game_over"] = True
+        winner = game["p1"] if game["p1_wins"] >= BUCKSHOT_WIN_TARGET else game["p2"]
+        loser = game["p2"] if winner == game["p1"] else game["p1"]
+        db_change_balance(winner, game["bet"] * 2)
+        db_log_game(winner, "buckshot", game["bet"], game["bet"] * 2, f"{game['p1_wins']}:{game['p2_wins']}")
+        db_log_game(loser, "buckshot", game["bet"], 0.0, f"{game['p1_wins']}:{game['p2_wins']}")
+        for uid in (game["p1"], game["p2"]):
+            try:
+                if uid == winner:
+                    await cq.bot.send_message(uid, f"🏆 <b>ПОБЕДА!</b>\nВыигрыш: +{game['bet']*2:.2f}₽\n💵 Баланс: {db_get_user(uid)['balance']:.2f}₽")
+                else:
+                    await cq.bot.send_message(uid, f"😢 Поражение.\nПотеряно: {game['bet']:.2f}₽\n💵 Баланс: {db_get_user(uid)['balance']:.2f}₽")
+            except: pass
+        cleanup_game_by_id(gid)
+    else:
+        await buckshot_show_turn(cq.bot, gid)
+
+# ==================== PVP: DICE 1v1 ====================
+async def start_pvp_dice_game(bot, p1, p2, amount):
+    p1u = db_get_user(p1); p2u = db_get_user(p2)
+    if not p1u or not p2u: return
+    if p1u["balance"] < amount or p2u["balance"] < amount:
+        for uid in (p1, p2):
+            try: await bot.send_message(uid, "❌ Недостаточно средств. Игра отменена.")
+            except: pass
+        return
+    cleanup_user_games(p1)
+    cleanup_user_games(p2)
+    db_change_balance(p1, -amount)
+    db_change_balance(p2, -amount)
+    gid = uuid.uuid4().hex[:8]
+    pvp_dice_games[gid] = {
+        "p1": p1, "p2": p2, "bet": amount,
+        "p1_roll": None, "p2_roll": None, "resolved": False,
+    }
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎲 Бросить кубик", callback_data=f"pdice_roll_{gid}")],
+    ])
+    for uid in (p1, p2):
+        try:
+            await bot.send_message(
+                uid,
+                f"🎲 <b>Кубик 1 на 1</b>\n\nСтавка: <b>{amount:.2f}₽</b>\nНажмите кнопку, чтобы бросить кубик:",
+                reply_markup=kb
+            )
+        except Exception as e:
+            cleanup_game_by_id(gid)
+            logging.warning(f"start_pvp_dice_game: {e}")
+
+@router.callback_query(F.data.startswith("pdice_roll_"))
+async def pvp_dice_roll(cq: CallbackQuery):
+    gid = cq.data[len("pdice_roll_"):]
+    game = pvp_dice_games.get(gid)
+    if not game or game.get("resolved"):
+        await cq.answer("Раунд уже завершён", show_alert=True); return
+    uid = cq.from_user.id
+    if uid not in (game["p1"], game["p2"]):
+        await cq.answer("Не ваш матч", show_alert=True); return
+    if uid == game["p1"]:
+        if game["p1_roll"] is not None:
+            await cq.answer("Вы уже бросили кубик", show_alert=True); return
+        game["p1_roll"] = random.randint(1, 6)
+        roll_val = game["p1_roll"]
+    else:
+        if game["p2_roll"] is not None:
+            await cq.answer("Вы уже бросили кубик", show_alert=True); return
+        game["p2_roll"] = random.randint(1, 6)
+        roll_val = game["p2_roll"]
+    await cq.answer(f"Выпало: {roll_val}")
+    try:
+        await cq.message.edit_text(f"🎲 Вы бросили кубик — выпало <b>{roll_val}</b>. Ждём соперника...")
+    except: pass
+
+    if game["p1_roll"] is not None and game["p2_roll"] is not None:
+        r1 = game["p1_roll"]
+        r2 = game["p2_roll"]
+
+        if r1 == r2:
+            game["p1_roll"] = None
+            game["p2_roll"] = None
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🎲 Перебросить кубик", callback_data=f"pdice_roll_{gid}")],
+            ])
+            for p_id in (game["p1"], game["p2"]):
+                try:
+                    await cq.bot.send_message(p_id, f"🤝 Ничья ({r1} : {r2})! Перебрасываем:", reply_markup=kb)
+                except: pass
+            return
+
+        game["resolved"] = True
+        cleanup_game_by_id(gid)
+        winner = game["p1"] if r1 > r2 else game["p2"]
+        loser = game["p2"] if winner == game["p1"] else game["p1"]
+        db_change_balance(winner, game["bet"] * 2)
+        db_log_game(winner, "pvp_dice", game["bet"], game["bet"] * 2, f"{r1}:{r2}")
+        db_log_game(loser, "pvp_dice", game["bet"], 0.0, f"{r1}:{r2}")
+        for p_id in (game["p1"], game["p2"]):
+            try:
+                if p_id == winner:
+                    await cq.bot.send_message(
+                        p_id,
+                        f"🏆 <b>ПОБЕДА!</b>\n\nБроски: <b>{r1} : {r2}</b>\n"
+                        f"Выигрыш: <b>+{game['bet']*2:.2f}₽</b>\n💵 Баланс: <b>{db_get_user(p_id)['balance']:.2f}₽</b>"
+                    )
+                else:
+                    await cq.bot.send_message(
+                        p_id,
+                        f"😢 Поражение.\n\nБроски: <b>{r1} : {r2}</b>\n"
+                        f"Потеряно: <b>-{game['bet']:.2f}₽</b>\n💵 Баланс: <b>{db_get_user(p_id)['balance']:.2f}₽</b>"
+                    )
+            except: pass
+
+# ==================== PVP: ODD / EVEN ====================
+async def start_oddeven_game(bot, p1, p2, amount):
+    p1u = db_get_user(p1); p2u = db_get_user(p2)
+    if not p1u or not p2u: return
+    if p1u["balance"] < amount or p2u["balance"] < amount:
+        for uid in (p1, p2):
+            try: await bot.send_message(uid, "❌ Недостаточно средств. Игра отменена.")
+            except: pass
+        return
+    cleanup_user_games(p1)
+    cleanup_user_games(p2)
+    db_change_balance(p1, -amount)
+    db_change_balance(p2, -amount)
+    picker = random.choice([p1, p2])
+    other = p2 if picker == p1 else p1
+    gid = uuid.uuid4().hex[:8]
+    oddeven_games[gid] = {"p1": p1, "p2": p2, "bet": amount, "picker": picker}
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="2️⃣ Чётное", callback_data=f"oe_pick_{gid}_even")],
+        [InlineKeyboardButton(text="1️⃣ Нечётное", callback_data=f"oe_pick_{gid}_odd")],
+    ])
+    try:
+        await bot.send_message(
+            picker,
+            f"🔢 <b>Чёт / Нечет</b>\n\nВы выбираете чётность числа (1–10).\nСтавка: <b>{amount:.2f}₽</b>\n\nВыберите:",
+            reply_markup=kb
+        )
+        await bot.send_message(
+            other,
+            f"🔢 <b>Чёт / Нечет</b>\n\nСоперник выбирает Чётное или Нечётное. Ждите результата...\nСтавка: <b>{amount:.2f}₽</b>"
+        )
+    except Exception as e:
+        cleanup_game_by_id(gid)
+        logging.warning(f"start_oddeven_game: {e}")
+
+@router.callback_query(F.data.startswith("oe_pick_"))
+async def oddeven_pick(cq: CallbackQuery):
+    parts = cq.data.split("_")
+    if len(parts) != 4: await cq.answer(); return
+    _, _, gid, parity = parts
+    game = oddeven_games.get(gid)
+    if not game:
+        await cq.answer("Игра не найдена", show_alert=True); return
+    if cq.from_user.id != game["picker"]:
+        await cq.answer("Не ваш выбор", show_alert=True); return
+    cleanup_game_by_id(gid)
+    await cq.answer("Генерируем число...")
+
+    number = random.randint(1, 10)
+
+    is_even = (number % 2 == 0)
+    guessed = (parity == "even" and is_even) or (parity == "odd" and not is_even)
+    other = game["p2"] if game["picker"] == game["p1"] else game["p1"]
+    winner = game["picker"] if guessed else other
+    loser = other if winner == game["picker"] else game["picker"]
+    parity_label = "Чётное" if parity == "even" else "Нечётное"
+    res_parity = "чётное" if is_even else "нечётное"
+
+    db_change_balance(winner, game["bet"] * 2)
+    db_log_game(winner, "pvp_oddeven", game["bet"], game["bet"] * 2, f"pick={parity}, num={number}")
+    db_log_game(loser, "pvp_oddeven", game["bet"], 0.0, f"pick={parity}, num={number}")
+
+    for uid in (game["p1"], game["p2"]):
+        try:
+            if uid == winner:
+                await cq.bot.send_message(
+                    uid,
+                    f"🎉 <b>ПОБЕДА!</b>\n\nВыпало число: <b>{number}</b> ({res_parity})\n"
+                    f"Выбор: <b>{parity_label}</b>\n"
+                    f"Выигрыш: <b>+{game['bet']*2:.2f}₽</b>\n💵 Баланс: <b>{db_get_user(uid)['balance']:.2f}₽</b>"
+                )
+            else:
+                await cq.bot.send_message(
+                    uid,
+                    f"😢 Поражение.\n\nВыпало число: <b>{number}</b> ({res_parity})\n"
+                    f"Выбор: <b>{parity_label}</b>\n"
+                    f"Потеряно: <b>-{game['bet']:.2f}₽</b>\n💵 Баланс: <b>{db_get_user(uid)['balance']:.2f}₽</b>"
+                )
+        except: pass
+
+# ==================== RUN ====================
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    db_init()
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.message.middleware(BanMiddleware())
+    dp.callback_query.middleware(BanMiddleware())
+    dp.message.middleware(SubscriptionMiddleware())
+    dp.callback_query.middleware(SubscriptionMiddleware())
+    dp.include_router(router)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
